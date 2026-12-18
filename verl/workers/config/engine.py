@@ -176,6 +176,7 @@ class McoreEngineConfig(EngineConfig):
 
     Args:
         param_offload (bool): Whether to offload parameters to CPU and release gradient buffers while inactive.
+        deduplicate_param_offload (bool): Store only the local portion of each replicated parameter on CPU.
         optimizer_offload (bool): Whether to offload optimizer states to CPU.
         tensor_model_parallel_size (int): Tensor model parallel size.
         expert_model_parallel_size (int): Expert model parallel size for MoE models.
@@ -207,6 +208,7 @@ class McoreEngineConfig(EngineConfig):
     # Runtime-only reservation shared by colocated engines, not a user-facing knob.
     _liger_flsce_capacity: Optional[tuple[int, int]] = field(default=None, init=False, repr=False)
     # mcore parallelism
+    deduplicate_param_offload: bool = False
     tensor_model_parallel_size: int = 1
     expert_model_parallel_size: int = 1
     expert_tensor_parallel_size: Optional[int] = None
@@ -241,6 +243,14 @@ class McoreEngineConfig(EngineConfig):
         assert self.strategy == "megatron"
         assert self.dtype in ["bfloat16", "float16"], f"dtype {self.dtype} not supported"
         from verl.workers.qat.low_precision import real_nvfp4_enabled
+
+        if self.deduplicate_param_offload:
+            if not self.param_offload:
+                raise ValueError("deduplicate_param_offload requires param_offload=True")
+            if self.use_megatron_fsdp:
+                raise ValueError("deduplicate_param_offload does not support Megatron FSDP")
+            if self.override_transformer_config.get("fp8") or self.override_transformer_config.get("fp4"):
+                raise ValueError("deduplicate_param_offload does not support FP8/FP4 models")
 
         if real_nvfp4_enabled(self.override_transformer_config):
             if self.qat.enable:

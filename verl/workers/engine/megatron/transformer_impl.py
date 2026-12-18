@@ -52,6 +52,7 @@ from verl.workers.engine.megatron.utils.dynamic_cp_scheduler import (
     postprocess_dynamic_cp_batch,
 )
 from verl.workers.engine.megatron.utils.megatron_utils import (
+    MegatronParamOffload,
     check_mtp_config,
     copy_megatron_model_to_cpu,
     get_megatron_module_device,
@@ -204,6 +205,7 @@ class MegatronEngine(BaseEngine):
 
         self._is_offload_param = self.engine_config.param_offload
         self._is_offload_optimizer = self.engine_config.optimizer_offload
+        self._dedup_offload = None
 
         self.mode = None
 
@@ -611,6 +613,9 @@ class MegatronEngine(BaseEngine):
             for model in self.module:
                 patch_postprocess(model)
 
+        if self.engine_config.deduplicate_param_offload:
+            self._dedup_offload = MegatronParamOffload(self.module, forward_only=self.engine_config.forward_only)
+
         # For forward_only, we don't need optimizer, lr_scheduler, checkpoint_mananager
         if self.engine_config.forward_only:
             self.optimizer = None
@@ -732,6 +737,18 @@ class MegatronEngine(BaseEngine):
         self.lr_scheduler.step(1)
         return get_megatron_last_lr(self.optimizer)
 
+    def _load_model(self, *, load_grad=True, load_frozen_params=True):
+        if self._dedup_offload is not None:
+            self._dedup_offload.reload(load_grad=load_grad, load_frozen_params=load_frozen_params)
+        else:
+            load_megatron_model_to_gpu(self.module, load_grad=load_grad, load_frozen_params=load_frozen_params)
+
+    def _offload_model(self):
+        if self._dedup_offload is not None:
+            self._dedup_offload.offload()
+        else:
+            offload_megatron_model_to_cpu(self.module)
+
     def to(self, device: str, model: bool = True, optimizer: bool = True, grad: bool = True):
         """
         Move model parameters, optimizer states, or both to the specified device.
@@ -749,12 +766,12 @@ class MegatronEngine(BaseEngine):
         assert device in (device_name, "cpu")
         if device == device_name:
             if model:
-                load_megatron_model_to_gpu(self.module, load_grad=grad)
+                self._load_model(load_grad=grad)
             if optimizer and self.optimizer is not None:
                 load_megatron_optimizer(self.optimizer)
         elif device == "cpu":
             if model:
-                offload_megatron_model_to_cpu(self.module)
+                self._offload_model()
             if optimizer and self.optimizer is not None:
                 offload_megatron_optimizer(self.optimizer)
         else:
@@ -762,10 +779,14 @@ class MegatronEngine(BaseEngine):
 
     def save_model_to_cpu(self) -> Any:
         """Snapshot Megatron model parameters to CPU memory."""
+        if self._dedup_offload is not None:
+            return self._dedup_offload.snapshot()
         return copy_megatron_model_to_cpu(self.module)
 
     def restore_model_from_cpu(self, saved_state: Any) -> None:
         """Restore Megatron model parameters from CPU memory."""
+        if self._dedup_offload is not None:
+            return self._dedup_offload.restore(saved_state)
         restore_megatron_model_from_cpu(self.module, saved_state)
 
     def get_data_parallel_rank(self):
@@ -811,13 +832,13 @@ class MegatronEngine(BaseEngine):
         """
         origin_module_device = get_megatron_module_device(self.module)
         if self._is_offload_param or origin_module_device == "cpu":
-            load_megatron_model_to_gpu(self.module, load_grad=True)
+            self._load_model()
         self.checkpoint_mananager.save_checkpoint(
             local_path=local_path, hdfs_path=hdfs_path, global_step=global_step, max_ckpt_to_keep=max_ckpt_to_keep
         )
         torch.distributed.barrier()
         if self._is_offload_param:
-            offload_megatron_model_to_cpu(self.module)
+            self._offload_model()
 
     def load_checkpoint(
         self, local_path: str, hdfs_path: str | None = None, del_local_after_load: bool = True, **kwargs
@@ -831,7 +852,9 @@ class MegatronEngine(BaseEngine):
             del_local_after_load: Whether to delete local copy after loading.
         """
         if self._is_offload_param:
-            load_megatron_model_to_gpu(self.module)
+            self._load_model()
+            if self._dedup_offload is not None:
+                self._dedup_offload.invalidate_read_only()
         if self._is_offload_optimizer:
             # The optimizer was offloaded right after construction. Megatron's
             # HybridDeviceOptimizer rebuilds its sub-optimizers inside
@@ -846,7 +869,7 @@ class MegatronEngine(BaseEngine):
             local_path=local_path, hdfs_path=hdfs_path, del_local_after_load=del_local_after_load
         )
         if self._is_offload_param:
-            offload_megatron_model_to_cpu(self.module)
+            self._offload_model()
         if self._is_offload_optimizer:
             offload_megatron_optimizer(self.optimizer)
 
@@ -1078,7 +1101,7 @@ class MegatronEngine(BaseEngine):
         if non_merge_lora_sync:
             peft_config = build_peft_config_for_vllm(self.model_config.lora)
         # when lora adapter only, we only load adapter weights when base sync is done, otherwise load all weights
-        load_megatron_model_to_gpu(self.module, load_grad=False, load_frozen_params=not adapter_only)
+        self._load_model(load_grad=False, load_frozen_params=not adapter_only)
         if adapter_only:
             export_kwargs = {}
             if (
@@ -1147,7 +1170,7 @@ class MegatronEngine(BaseEngine):
         comm-stubbed probe owns all shard geometry). Pure export, no side
         effects. Params owned by another pipeline stage yield an empty shard
         (zero-count lockstep rows; see the index builder)."""
-        load_megatron_model_to_gpu(self.module, load_grad=False)
+        self._load_model(load_grad=False)
         index = self._mcore_export_index()
 
         def _gen():

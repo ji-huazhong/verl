@@ -521,6 +521,15 @@ def offload_megatron_model_to_cpu(models):
     get_torch_device().empty_cache()
 
 
+def _reload_ddp_buffer(buffer, load_grad, *, move_params=True):
+    # GDN can recreate a differently sized grad storage before reload.
+    # Preserve that allocation instead of resizing it to the old size.
+    if load_grad and buffer.grad_data_size and buffer.grad_data.untyped_storage().nbytes():
+        buffer.grad_data.zero_()
+        buffer.grad_data_size = 0
+    buffer.reload_from_cpu(move_params=move_params, move_grads=load_grad)
+
+
 @torch.no_grad()
 def load_megatron_model_to_gpu(models, load_grad=True, load_frozen_params=True):
     """
@@ -533,12 +542,7 @@ def load_megatron_model_to_gpu(models, load_grad=True, load_frozen_params=True):
     for model_chunk in models:
         if isinstance(model_chunk, DDP):
             for buffer in (*model_chunk.buffers, *model_chunk.expert_parallel_buffers):
-                # GDN can recreate a differently sized grad storage before reload.
-                # Preserve that allocation instead of resizing it to the old size.
-                if load_grad and buffer.grad_data_size and buffer.grad_data.untyped_storage().nbytes():
-                    buffer.grad_data.zero_()
-                    buffer.grad_data_size = 0
-                buffer.reload_from_cpu(move_grads=load_grad)
+                _reload_ddp_buffer(buffer, load_grad)
 
             # Load frozen parameters that were offloaded (e.g. base model in LoRA/PEFT)
             if load_frozen_params:
@@ -554,6 +558,213 @@ def load_megatron_model_to_gpu(models, load_grad=True, load_frozen_params=True):
                 if param.grad is not None:
                     param.grad = param.grad.to(device_id, non_blocking=True)
     get_torch_device().empty_cache()
+
+
+@dataclass
+class _Shard:
+    """A retained view into the original device storage and its pinned CPU backup."""
+
+    local: torch.Tensor
+    host: torch.Tensor | None = None
+
+    def save(self):
+        if self.host is None:
+            self.host = torch.empty_like(self.local, device="cpu", pin_memory=True)
+        self.host.copy_(self.local, non_blocking=True)
+
+    def snapshot(self, offloaded):
+        source = self.host if offloaded else self.local
+        return torch.empty_like(source, device="cpu", pin_memory=True).copy_(source, non_blocking=True)
+
+
+class _ReadOnlyShard(_Shard):
+    """Frozen and forward-only parameters have no DDP bucket to gather them."""
+
+    def __init__(self, param, group):
+        # Keep the physical layout, including transposed weights and tied views.
+        storage = param.untyped_storage()
+        self.flat = param.detach().as_strided((storage.nbytes() // param.element_size(),), (1,), 0)
+        self.group = group
+        self.width = (self.flat.numel() + group.size() - 1) // group.size()
+        start = group.rank() * self.width
+        super().__init__(self.flat[start : start + self.width])
+
+    def reload(self):
+        storage = self.flat.untyped_storage()
+        storage.resize_(self.flat.nbytes)
+        if self.group.size() == 1:
+            self.local.copy_(self.host, non_blocking=True)
+            return
+
+        # NCCL supports in-place all-gather into the rank's own slot. Other
+        # backends need a distinct input. Pad uneven shards only on device.
+        size = self.width * self.group.size()
+        out = self.flat if self.flat.numel() == size else self.flat.new_empty(size)
+        if self.flat.is_cuda:
+            src = out.narrow(0, self.group.rank() * self.width, self.width)
+        else:
+            src = out.new_empty(self.width)
+        src[: self.host.numel()].copy_(self.host, non_blocking=True)
+        src[self.host.numel() :].zero_()
+        torch.distributed.all_gather_into_tensor(out, src, group=self.group)
+        if out is not self.flat:
+            self.flat.copy_(out[: self.flat.numel()])
+
+
+class MegatronParamOffload:
+    """Own one CPU shard per replica. All ranks must enter reload in the same order."""
+
+    def __init__(self, models, *, forward_only: bool):
+        self.models = models
+        self.buffers = []
+        self.trainable = []
+        self.read_only = []
+        self.offloaded = False
+        self.read_only_offloaded = False
+        self._read_only_valid = False
+        seen = {}
+        for model in models:
+            if isinstance(model, DDP):
+                self._add_ddp(model)
+            elif not forward_only:
+                raise ValueError("deduplicate_param_offload requires a DDP-wrapped trainable model")
+        ddp_storages = {buffer.param_data.untyped_storage() for buffer, _ in self.buffers}
+        for model in models:
+            for param in model.parameters():
+                if isinstance(model, DDP) and param.requires_grad:
+                    continue
+                if param.grad is not None:
+                    raise ValueError("Read-only offload requires parameters without gradients")
+                if not param.numel():
+                    continue
+                group = (
+                    parallel_state.get_data_parallel_group(with_context_parallel=True)
+                    if getattr(param, "allreduce", True)
+                    else parallel_state.get_expert_data_parallel_group()
+                )
+                storage = param.untyped_storage()
+                if storage in ddp_storages:
+                    raise ValueError("A read-only parameter shares storage with a trainable DDP bucket")
+                if storage in seen:
+                    if seen[storage] != (group, param.dtype):
+                        raise ValueError("Aliased parameters must have identical replica groups and dtypes")
+                    continue
+                seen[storage] = (group, param.dtype)
+                self.read_only.append(_ReadOnlyShard(param, group))
+
+        full_bytes = sum(size for _, size in self.buffers) + sum(s.flat.nbytes for s in self.read_only)
+        shard_bytes = sum(s.local.nbytes for s in self.trainable + self.read_only)
+        logger.info(
+            "Megatron parameter offload on rank %d (forward_only=%s): %d CPU shard bytes, %d original bytes",
+            torch.distributed.get_rank(),
+            forward_only,
+            shard_bytes,
+            full_bytes,
+        )
+
+    def _add_ddp(self, model):
+        from megatron.core.distributed.param_and_grad_buffer import shard_buffer
+
+        config = model.ddp_config
+        if (
+            not config.use_distributed_optimizer
+            or config.overlap_param_gather
+            or getattr(config, "use_layer_wise_param_layout", False)
+            or getattr(config, "num_distributed_optimizer_instances", 1) != 1
+        ):
+            raise ValueError("deduplicate_param_offload requires one DistributedOptimizer without gather overlap")
+        for buffer in (*model.buffers, *model.expert_parallel_buffers):
+            if buffer.param_data is None or getattr(buffer, "shared_buffer", None) is not None:
+                raise ValueError("deduplicate_param_offload requires independent DDP parameter storage")
+            self.buffers.append((buffer, buffer.param_data.untyped_storage().nbytes()))
+        # Match MCore's *per-bucket* shard boundaries, including its DP padding.
+        # Each expert bucket group carries its own optimizer instance group.
+        for group in (*model.bucket_groups, *model.expert_parallel_bucket_groups):
+            rank = group.intra_distributed_optimizer_instance_rank
+            size = group.intra_distributed_optimizer_instance_size
+            for bucket in group.buckets:
+                self.trainable.append(_Shard(shard_buffer(bucket.param_data, size)[rank]))
+
+    @torch.no_grad()
+    def offload(self):
+        if not self.offloaded:
+            for shard in self.trainable:
+                shard.save()
+        if not self._read_only_valid:
+            for shard in self.read_only:
+                shard.save()
+        for buffer, _ in self.buffers:
+            buffer.offload_to_cpu(move_params=False)
+        for model in self.models:
+            _clear_te_fp8_weight_workspaces(model)
+        # Complete all D2H reads before releasing the shared bucket storages.
+        device = get_torch_device()
+        device.current_stream().synchronize()
+        if not self.offloaded:
+            for buffer, _ in self.buffers:
+                buffer.param_data.untyped_storage().resize_(0)
+            self.offloaded = True
+        if not self.read_only_offloaded:
+            for shard in self.read_only:
+                shard.flat.untyped_storage().resize_(0)
+            self.read_only_offloaded = True
+        self._read_only_valid = True
+        device.empty_cache()
+
+    @torch.no_grad()
+    def reload(self, *, load_grad=True, load_frozen_params=True):
+        if self.offloaded:
+            for buffer, nbytes in self.buffers:
+                buffer.param_data.untyped_storage().resize_(nbytes)
+            for shard in self.trainable:
+                shard.local.copy_(shard.host, non_blocking=True)
+            self._sync_params()
+            self.offloaded = False
+        if self.read_only_offloaded and load_frozen_params:
+            for shard in self.read_only:
+                shard.reload()
+            self.read_only_offloaded = False
+        # A weights-only export may be followed by training without another offload.
+        for buffer, _ in self.buffers:
+            _reload_ddp_buffer(buffer, load_grad, move_params=False)
+
+    def _sync_params(self):
+        for model in self.models:
+            if isinstance(model, DDP):
+                model.start_param_sync(force_sync=True)
+
+    def invalidate_read_only(self):
+        """A checkpoint can replace frozen weights previously cached on CPU."""
+        if self.read_only_offloaded:
+            raise RuntimeError("Reload frozen parameters before invalidating their CPU shards")
+        self._read_only_valid = False
+
+    @torch.no_grad()
+    def snapshot(self):
+        state = [shard.snapshot(self.offloaded) for shard in self.trainable]
+        state.extend(shard.snapshot(self.read_only_offloaded) for shard in self.read_only)
+        get_torch_device().current_stream().synchronize()
+        return state
+
+    @torch.no_grad()
+    def restore(self, state):
+        # Keep snapshots independent of the reusable offload buffers. Restoring
+        # an offloaded model never materializes a full parameter on the host.
+        if self.read_only and not self.read_only_offloaded:
+            # A previous asynchronous H2D transfer may still read the pinned backup.
+            get_torch_device().current_stream().synchronize()
+        for shard, value in zip(self.trainable, state[: len(self.trainable)], strict=True):
+            target = shard.host if self.offloaded else shard.local
+            target.copy_(value, non_blocking=True)
+        if not self.offloaded:
+            self._sync_params()
+        for shard, value in zip(self.read_only, state[len(self.trainable) :], strict=True):
+            if shard.host is None:
+                shard.host = torch.empty_like(value, pin_memory=True)
+            shard.host.copy_(value)
+            if not self.read_only_offloaded:
+                shard.reload()
+        self._read_only_valid = True
 
 
 def _iter_optimizer_leaves(optimizer):

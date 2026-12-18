@@ -219,6 +219,16 @@ Megatron-related parameters
   - ``actor_rollout_ref.actor.megatron.param_offload`` / ``optimizer_offload``:
     Offload parameters and optimizer states to CPU when GPU memory is insufficient. Parameter offload also releases
     gradient buffers while the actor is inactive.
+  - ``actor_rollout_ref.actor.megatron.deduplicate_param_offload`` (default ``False``)
+    Enable with ``param_offload=True`` when CPU memory limits the job. Each replica saves its share of each DDP
+    bucket and Megatron gathers the weights on reload. All ranks in a replica group must reload in the same order.
+    With eight GPUs, TP=2, PP=CP=ETP=1 and EP=8, each rank saves one quarter of its dense weights and all of its
+    local experts because the expert data parallel group has size one. Optimizer state placement stays unchanged.
+
+    The reference model inherits this setting. Set ``actor_rollout_ref.ref.megatron.deduplicate_param_offload=False``
+    when keeping the reference model on GPU. Frozen and reference weights reuse their CPU shards across switches.
+    Training requires standard Megatron DDP with one distributed optimizer instance, independent parameter and
+    gradient buffers, and ``overlap_param_gather=False``. Use BF16 or FP16 weights.
   - ``+actor_rollout_ref.actor.megatron.override_transformer_config.recompute_method`` / ``recompute_granularity`` / ``recompute_num_layers``:
     Gradient checkpointing controls. Enable (e.g., ``uniform``, ``full``, ``1``) to trade computation for memory.
   - ``+actor_rollout_ref.actor.megatron.override_transformer_config.moe_router_dtype`` / ``moe_shared_expert_overlap`` / ``moe_permute_fusion`` / ``moe_enable_deepep`` / ``moe_token_dispatcher_type``:
