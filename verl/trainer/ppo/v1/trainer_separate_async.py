@@ -27,6 +27,7 @@ from verl.trainer.config import HybridRolloutSwitchConfig
 from verl.trainer.ppo.utils import Role, need_reward_model
 from verl.trainer.ppo.v1.trainer_base import PPOTrainer, register_trainer
 from verl.trainer.utils.skip import SkipManager
+from verl.utils.distributed.comm_suspend import resolve_comm_suspend_plan
 from verl.utils.misc.config import omega_conf_to_dataclass
 from verl.utils.profiler import marked_timer
 from verl.workers.engine_workers import DetachActorWorker
@@ -202,6 +203,9 @@ class PPOTrainerSeparateAsync(PPOTrainer):
             config=checkpoint_engine_config,
             actor_wg=self.actor_rollout_wg,
             rollout=RolloutPoolHandle(self.llm_server_manager, LLMServerManager.STANDALONE_POOL),
+            comm_plan=resolve_comm_suspend_plan(
+                self.config, pool="standalone", backend=checkpoint_engine_config.backend
+            ),
         )
 
         # hybrid engine is in rollout mode after initialization
@@ -462,4 +466,6 @@ class PPOTrainerSeparateAsync(PPOTrainer):
         if not self._enable_hybrid_replicas:
             return
         ray.get(self.llm_server_manager.disable_pool.remote(LLMServerManager.HYBRID_POOL))
+        if self.config.trainer.get("enable_comm_suspend", False):
+            self.checkpoint_manager.resume_training_comms()
         self.current_mode = HybridEngineMode.TRAINER

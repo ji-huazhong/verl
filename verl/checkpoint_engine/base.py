@@ -24,6 +24,7 @@ import torch
 from verl.single_controller.base import Worker
 from verl.single_controller.base.decorator import Dispatch, register
 from verl.single_controller.ray import RayClassWithInitArgs, RayWorkerGroup
+from verl.utils.distributed.comm_suspend import CommSuspendPlan
 from verl.utils.distributed.distributed import initialize_global_process_group_ray
 from verl.utils.distributed.ray_utils import auto_await
 from verl.utils.misc.import_utils import import_external_libs
@@ -55,7 +56,7 @@ class CheckpointEngineRegistry:
     _registry: dict[str, type["CheckpointEngine"]] = {}
 
     # Engine modules whose import failed, keyed by module name. Each engine pulls
-    # its own transport dependency (cupy for nccl/nixl, nixl, torch_npu for hccl,
+    # its own transport dependency (cupy for nixl, nixl, torch_npu for hccl,
     # ...) and `verl.checkpoint_engine` imports them all optionally, so a missing
     # dependency would otherwise only show up as an unregistered backend.
     _import_errors: dict[str, ImportError] = {}
@@ -513,12 +514,16 @@ class CheckpointEngineManager:
             Mutually exclusive with ``replicas``.
     """
 
+    comm_plan = CommSuspendPlan()
+    training_idle = False
+
     def __init__(
         self,
         config: CheckpointEngineConfig,
         actor_wg: RayWorkerGroup,
         replicas: list[RolloutReplica] | None = None,
         rollout: RolloutPoolHandle | None = None,
+        comm_plan: CommSuspendPlan | None = None,
     ) -> None:
         if (replicas is None) == (rollout is None):
             raise ValueError("Pass either replicas or rollout.")
@@ -529,6 +534,8 @@ class CheckpointEngineManager:
         self.actor_wg = actor_wg
         self.replicas = replicas
         self._rollout = rollout
+        self.comm_plan = comm_plan or CommSuspendPlan()
+        self._transfer_workers = None
         # set while a sync is writing rollout weights; a failed sync leaves it set, so generation stays
         # blocked until a later sync completes. It lives in this manager, so a replica resumed through
         # another handle (fully_async rollouter rebalance) bypasses it; move it onto the server actors
@@ -572,10 +579,11 @@ class CheckpointEngineManager:
         actor_wg = self.actor_wg
 
         # 1. prepare all workers
-        metadata = ray.get(
-            actor_wg.execute_checkpoint_engine(["prepare"] * actor_wg.world_size)
-            + rollout.execute_checkpoint_engine(["prepare"] * rollout.world_size)
-        )
+        def prepare(group):
+            extra = {"suspend_transfer": [True] * group.world_size} if self.comm_plan.transfer else {}
+            return group.execute_checkpoint_engine(["prepare"] * group.world_size, **extra)
+
+        metadata = ray.get(prepare(actor_wg) + prepare(rollout))
 
         # 2. build communication topology between all workers
         actor_wg_kwargs, rollout_kwargs = self.backend_cls.build_topology(
@@ -593,6 +601,19 @@ class CheckpointEngineManager:
         ray.get(
             actor_wg.execute_checkpoint_engine(**actor_wg_kwargs) + rollout.execute_checkpoint_engine(**rollout_kwargs)
         )
+        if getattr(self.backend_cls, "uses_torch_transfer", False):
+            self._transfer_workers = rollout
+
+    def close_transfer(self):
+        """Drain both ends before shutting down the unregistered backend."""
+        if self._transfer_workers is None:
+            return
+        rollout = self._transfer_workers
+        ray.get(
+            self.actor_wg.execute_checkpoint_engine(["close_transfer"] * self.actor_wg.world_size)
+            + rollout.execute_checkpoint_engine(["close_transfer"] * rollout.world_size)
+        )
+        self._transfer_workers = None
 
     @property
     def _rollout_pool(self) -> RolloutPoolHandle | None:
@@ -647,12 +668,20 @@ class CheckpointEngineManager:
         self.replicas = [r for r in self.replicas if r not in replicas_set]
 
     @auto_await
+    async def resume_training_comms(self):
+        if self.training_idle:
+            await asyncio.gather(*self.actor_wg.set_training_comms_idle(idle=False))
+            self.training_idle = False
+
+    @auto_await
     async def sleep_replicas(self):
         """Sleep all rollout replicas: free weight and kv_cache device memory."""
         if self._rollout_pool is not None:
             await self._rollout_pool.sleep()
-            return
-        await asyncio.gather(*[r.sleep() for r in self.replicas])
+        else:
+            await asyncio.gather(*[r.sleep() for r in self.replicas])
+        if self.training_idle:
+            await self.resume_training_comms()
 
     @auto_await
     async def wake_up_replicas(self):
@@ -742,8 +771,12 @@ class CheckpointEngineManager:
         # 0. update weights for sync training with colocated actor and rollout
         # No global_steps check here: the only caller without one wakes replicas back up on unchanged
         # weights, so the current salt still matches what the external KV store holds.
+        if self.training_idle:
+            raise RuntimeError("Sleep the hybrid pool before refreshing weights while training groups are suspended")
         if self.backend == "naive":
-            await asyncio.gather(*self.actor_wg.update_weights(global_steps=global_steps, mode=self.backend))
+            kwargs = {"suspend_training": True} if self.comm_plan.training else {}
+            await asyncio.gather(*self.actor_wg.update_weights(global_steps=global_steps, mode=self.backend, **kwargs))
+            self.training_idle = self.comm_plan.training
             return {}
 
         if getattr(getattr(self, "backend_cls", None), "is_vllm_native", False):
@@ -802,6 +835,9 @@ class CheckpointEngineManager:
             await asyncio.gather(*[h.set_global_steps.remote(global_steps) for h in server_handles])
 
         if is_colocated:
+            if self.comm_plan.training:
+                await asyncio.gather(*self.actor_wg.set_training_comms_idle(idle=True))
+                self.training_idle = True
             if wake_servers:
                 await asyncio.gather(*[h.wake_up.remote(tags=["kv_cache"]) for h in wake_servers])
         else:
@@ -825,7 +861,11 @@ class CheckpointEngineManager:
                 workers.extend(replica.workers)
         rollout = RayWorkerGroup(worker_handles=workers, ray_cls_with_init=RayClassWithInitArgs(cls=_worker_cls))
 
-        if not self.backend_cls.support_publish_weights:
+        if hasattr(self.backend_cls, "reset_delta_baseline") and self._weights_dirty:
+            # A previous coupled commit failed with generation paused and KV already released.
+            # The sender's snapshots may include weights that only some TP workers installed.
+            ray.get(self.actor_wg.execute_checkpoint_engine(["reset_delta_baseline"] * self.actor_wg.world_size))
+        elif not self.backend_cls.support_publish_weights:
             # Coupled transports allocate receive buffers and start collectives in
             # build_process_group(), so preserve the original ordering: quiesce
             # rollout and release its KV cache before either of those operations.
@@ -869,14 +909,22 @@ class CheckpointEngineManager:
         self._weights_dirty = True
         rollout_committed = rollout.update_weights(global_steps=global_steps)
         results = await asyncio.gather(*trainer_published, *rollout_committed)
-        self._weights_dirty = False
-        self._applied_global_steps = global_steps
 
+        def mark_committed():
+            self._weights_dirty = False
+            self._applied_global_steps = global_steps
+
+        commit_after_finalize = self.comm_plan.transfer or getattr(self.backend_cls, "uses_torch_transfer", False)
+        if not commit_after_finalize:
+            mark_committed()
         await asyncio.gather(
             *self.actor_wg.execute_checkpoint_engine(["finalize"] * self.actor_wg.world_size),
             *rollout.execute_checkpoint_engine(["finalize"] * rollout.world_size),
         )
 
+        if commit_after_finalize:
+            # A failed suspend or shutdown leaves the transfer group in an unknown state.
+            mark_committed()
         await self.resume_kv_cache_replicas()
         await self.resume_generation_replicas()
         return self._merge_sync_metrics(results[: self.actor_wg.world_size])

@@ -15,7 +15,7 @@
 
 Puts the delta on the trainer->rollout wire: the trainer byte-diffs against a
 pinned-CPU snapshot and broadcasts only the changed ``(position, value)`` pairs
-over the same ``ray.util.collective`` NCCL group the full-weight
+over the same independent PyTorch NCCL group the full-weight
 :class:`NCCLCheckpointEngine` uses (actor rank0 -> rollout CheckpointEngineWorkers).
 With SGLang, each rollout worker hands its local copy of the sparse payload to
 its colocated SGLang TP worker via same-GPU ``update_weights_from_tensor`` IPC,
@@ -47,7 +47,7 @@ protocol continuity with the receiver's delta_loader.
 
 Ascend (NPU): the delta protocol itself is platform-agnostic; only the flush
 transport is not. :class:`HCCLDeltaShardedCheckpointEngine`
-(:mod:`verl.checkpoint_engine.delta_checkpoint_engine_npu`) subclasses this
+subclasses this
 engine and overrides the transport seam (``_bcast_send`` / ``_bcast_recv``,
 ``init_process_group``) with HCCL over a vLLM ``StatelessProcessGroup`` -- the
 same scheme :class:`HCCLCheckpointEngine` uses.
@@ -72,20 +72,6 @@ from .delta_sync.encode import DeltaFlush, DeltaParam
 from .delta_sync.encode import checksum as _checksum
 from .delta_sync.sparse_gather import gather_slot_entries_to_rank0
 from .nccl_checkpoint_engine import MasterMetadata, NCCLCheckpointEngine, WorkerMetadata
-
-try:
-    from unittest.mock import patch
-
-    import ray.util.collective as collective
-
-    with patch("importlib.metadata.distributions", return_value=[]):
-        import cupy as cp
-except ImportError:
-    # Ascend has neither cupy nor ray's NCCL collective. The module must still
-    # import there: HCCLDeltaShardedCheckpointEngine (delta_checkpoint_engine_npu)
-    # subclasses this engine and registers the "delta_sharded" backend on NPU.
-    cp = None
-    collective = None
 
 logger = logging.getLogger(__name__)
 
@@ -274,17 +260,11 @@ class DeltaShardedCheckpointEngine(NCCLCheckpointEngine):
 
     send_weights_takes_engine = True
 
-    def prepare(self) -> WorkerMetadata:
-        # Delta broadcasts small per-flush buffers directly, so skip the parent's
-        # 2 * bucket_size fixed buffers. Still hand back the master zmq endpoint
-        # that build_topology() distributes to the rollout workers.
-        #
-        # Only rank 0 broadcasts here (see the assert in send_weights) and this engine has no relay
-        # path, so it always takes the parent's single-sender topology.
-        master = (
-            MasterMetadata(zmq_ip=self.ip, zmq_port=self.listen_port, multi_sender=False) if self.is_master else None
-        )
-        return WorkerMetadata(node_id=self.get_node_id(), master=master)
+    resume_on_payload = True
+
+    def prepare(self, suspend_transfer: bool = False) -> WorkerMetadata:
+        # Only rank 0 owns the gathered delta. Flushes allocate their own tensors.
+        return self._prepare_transfer(suspend_transfer, multi_sender=False)
 
     # ---- trainer side ----
     # ---- shared STREAMING wire ----
@@ -297,16 +277,13 @@ class DeltaShardedCheckpointEngine(NCCLCheckpointEngine):
     # two; everything else -- encode, sparse gather, bucketing, receive protocol -- is shared.
     def _bcast_send(self, t: torch.Tensor) -> None:
         """Rank 0 -> rollout broadcast of one wire buffer (sender side)."""
-        # Stage into cupy-owned buffers: ray's NCCL broadcast is enqueued on a separate
-        # stream with no recordStream on its inputs, so broadcasting a zero-copy view of
-        # these torch tensors (freed right after this call) would race with allocator reuse.
-        arr = cp.empty(t.numel(), dtype=cp.uint8)
-        arr[:] = cp.asarray(t)
-        collective.broadcast(arr, src_rank=0, group_name=self.group_name)
+        self._transfer.transition(False)
+        self._transfer.broadcast(t)
 
     def _bcast_recv(self, t: torch.Tensor) -> None:
-        """Rollout-side receive of one wire buffer."""
-        collective.broadcast(t, src_rank=0, group_name=self.group_name)
+        """Resume only on a real payload, including a dense verification sweep."""
+        self._transfer.transition(False)
+        self._transfer.broadcast(t)
 
     def _publish_flush(self, flush: DeltaFlush, first: bool, is_last: bool) -> None:
         meta = {
@@ -358,30 +335,6 @@ class DeltaShardedCheckpointEngine(NCCLCheckpointEngine):
         self.socket.send_pyobj(meta)
         val_u8 = values.view(torch.uint8)
         self._bcast_send(val_u8)
-
-    def _release_staging_pool(self, phase: str) -> None:
-        """Return the cupy staging pool's blocks to CUDA and log the evidence:
-        ``held`` is what the pool would have kept from the device without this
-        release, and the device-free delta shows the memory actually coming
-        back (warning level so the default worker log level records it)."""
-        if cp is None:
-            # No cupy on this platform (Ascend): the HCCL subclass stages plain
-            # torch tensors, so there is no staging pool to release.
-            return
-        from verl.utils.distributed.device import get_torch_device
-
-        pool = cp.get_default_memory_pool()
-        held = pool.total_bytes()
-        free_before, _ = get_torch_device().mem_get_info()
-        pool.free_all_blocks()
-        free_after, _ = get_torch_device().mem_get_info()
-        logger.warning(
-            "cupy staging pool after %s send: held %.2fGB; device free %.2f->%.2fGB on release",
-            phase,
-            held / (1 << 30),
-            free_before / (1 << 30),
-            free_after / (1 << 30),
-        )
 
     def _publish_terminal(self, first: bool) -> None:
         """End-of-stream marker when zero flushes were produced (no broadcast, just a signal)."""
@@ -438,11 +391,16 @@ class DeltaShardedCheckpointEngine(NCCLCheckpointEngine):
         self.encoding = encoding
         # SGLang supports verify_every > 0; vLLM rejects it at startup.
         self.verify_every = int(verify_every)
-        self._shard_seeded = False
+        self.reset_delta_baseline()
         # Gather the per-param sparse deltas in groups of this many parameters
         # (one count-matrix all_gather + two padded gathers per group instead of
         # three collectives per parameter).
         self.batch_gather = int(batch_gather)
+
+    def reset_delta_baseline(self) -> None:
+        """After a failed install, re-send the full model and re-prime the shard snapshots."""
+        self._shard_seeded = False
+        self._steady_count = 0
 
     def _verify_due(self) -> bool:
         """True on every K-th steady sync when constructed with ``verify_every=K``."""
@@ -575,11 +533,6 @@ class DeltaShardedCheckpointEngine(NCCLCheckpointEngine):
             self._publish_terminal(True)
         # warning level on purpose: worker default log level swallows info, and the
         # one-off seed cost is the number people ask for when sizing a run.
-        # the cupy staging pool does not return its blocks to CUDA on its own;
-        # after streaming up to 2x bucket_size through it, give the memory back
-        # so the trainer's next optimizer/forward pass can use it (raw cudaMalloc
-        # OOMs on tight mcore shapes otherwise).
-        self._release_staging_pool("seed")
         logger.warning(
             "delta-sharded FULL-%s v=%s done in %.1fs (flushes=%d elems=%d wire=%.1fGB)",
             "VERIFY" if verify else "SEED",
@@ -685,7 +638,6 @@ class DeltaShardedCheckpointEngine(NCCLCheckpointEngine):
             self._send_full_seed(full, global_steps, verify=True)
         if not is_r0:
             return
-        self._release_staging_pool("steady")  # return staging blocks to CUDA between syncs
         logger.info("delta-sharded send v=%s delta flushes=%d (streamed)", global_steps, n_flushes)
         if not total_elems:
             return None
@@ -706,9 +658,10 @@ class HCCLDeltaMasterMetadata(MasterMetadata):
     dist_port: int = 0
 
 
-@CheckpointEngineRegistry.register("delta_sharded")
 class HCCLDeltaShardedCheckpointEngine(DeltaShardedCheckpointEngine):
     """``delta_sharded`` backend on Ascend: HCCL transport, inherited delta protocol."""
+
+    uses_torch_transfer = False
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -735,7 +688,7 @@ class HCCLDeltaShardedCheckpointEngine(DeltaShardedCheckpointEngine):
 
     def init_process_group(self, rank: int, world_size: int, master_metadata: MasterMetadata, num_senders: int):
         """Stand up the HCCL group (a vLLM StatelessProcessGroup, the same scheme
-        HCCLCheckpointEngine uses) instead of the parent's ray NCCL group."""
+        HCCLCheckpointEngine uses) instead of the parent's PyTorch NCCL group."""
         from verl.utils.distributed.distributed import stateless_init_process_group
 
         self.num_senders = num_senders

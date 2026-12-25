@@ -92,6 +92,7 @@ from verl.utils.dataset.dataloader import (
     resolve_gen_batch_size as resolve_custom_gen_batch_size,
 )
 from verl.utils.dataset.rl_dataset import collate_fn
+from verl.utils.distributed.comm_suspend import resolve_comm_suspend_plan
 from verl.utils.logger.metric import reduce_metrics
 from verl.utils.logger.tracking import DapoFilteredRewardTableLogger, Tracking, ValidationGenerationsLogger
 from verl.utils.misc.config import omega_conf_to_dataclass
@@ -393,9 +394,11 @@ class PPOTrainer(ABC):
         # Trainers that set ``_enable_hybrid_replicas = False`` (separate_async with
         # hybrid_rollout.enable_switch=False) get no hybrid pool on the training GPUs.
         if getattr(self, "_enable_hybrid_replicas", True):
+            plan = resolve_comm_suspend_plan(self.config, pool="hybrid", backend=checkpoint_engine_config.backend)
             hybrid_pool = self.llm_server_manager.init_hybrid_pool.remote(
                 worker_handles=self.actor_rollout_wg.workers,
                 rollout_resource_pool=actor_rollout_resource_pool,
+                **({"suspend_rollout_comms": True} if plan.rollout else {}),
             )
             # Wait for the hybrid pool, but stop as soon as it or a pool started above fails.
             waiting = [hybrid_pool, *pending_pools]
@@ -410,6 +413,7 @@ class PPOTrainer(ABC):
                 config=checkpoint_engine_config,
                 actor_wg=self.actor_rollout_wg,
                 rollout=RolloutPoolHandle(self.llm_server_manager, LLMServerManager.HYBRID_POOL),
+                comm_plan=plan,
             )
             logger.info("checkpoint engine manager initialized")
         else:
@@ -539,6 +543,7 @@ class PPOTrainer(ABC):
             pprint(f"Initial validation metrics: {val_metrics}")
             self.logger.log(data=val_metrics, step=self.global_steps)
             if self.config.trainer.get("val_only", False):
+                self._finish_comm_suspend()
                 self._shutdown_dump_executor()
                 return
 
@@ -653,11 +658,16 @@ class PPOTrainer(ABC):
             next_step, self.global_steps = self.global_steps, last_completed_step
             try:
                 SkipManager.set_step(self.global_steps)
+                slept_for_save = False
                 if self.config.trainer.save_freq > 0 and self.global_steps % self.config.trainer.save_freq != 0:
                     with marked_timer("save_checkpoint", self.timing_raw, color="green"):
+                        slept_for_save = self._finish_comm_suspend(final=False)
                         self._save_checkpoint()
                 if self.config.trainer.test_freq > 0 and self.global_steps % self.config.trainer.test_freq != 0:
                     with marked_timer("testing", self.timing_raw, color="green"):
+                        if slept_for_save:
+                            self.checkpoint_manager.update_weights(self.global_steps)
+                            self.checkpoint_manager.resume_generation_replicas()
                         self.on_validate_begin()
                         last_val_metrics = self._validate()
                         self.on_validate_end()
@@ -666,7 +676,21 @@ class PPOTrainer(ABC):
                 self.global_steps = next_step
                 SkipManager.set_step(self.global_steps)
         self.on_train_end()
+        self._finish_comm_suspend()
         self._shutdown_dump_executor()
+
+    def _finish_comm_suspend(self, *, final=True) -> bool:
+        """Return whether a subsequent validation must wake a sleeping hybrid pool."""
+        enabled = self.config.trainer.get("enable_comm_suspend", False)
+        manager = getattr(self, "standalone_checkpoint_manager", None)
+        slept = enabled and self.checkpoint_manager is not None and self.checkpoint_manager.training_idle
+        if slept:
+            self.checkpoint_manager.abort_replicas()
+            self.checkpoint_manager.sleep_replicas()
+        if final and manager is not None:
+            manager.wait_for_weight_update()
+            manager.close_transfer()
+        return slept
 
     def step(self, metrics: dict, timing_raw: dict) -> KVBatchMeta:
         train_batch_size = self.config.data.train_batch_size

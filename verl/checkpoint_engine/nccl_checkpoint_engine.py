@@ -11,9 +11,6 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-# Postpone annotation evaluation: on Ascend `cp` is None (no cupy), and the eager
-# class-body annotation `cp.ndarray | torch.Tensor` in BroadcastOperation would
-# otherwise fail at import time.
 from __future__ import annotations
 
 import asyncio
@@ -21,6 +18,7 @@ import logging
 import os
 import time
 from dataclasses import dataclass
+from datetime import timedelta
 from typing import AsyncGenerator, Generator
 
 import ray
@@ -34,21 +32,9 @@ from verl.checkpoint_engine.base import (
     merge_weight_chunks,
     split_weight_chunks,
 )
+from verl.plugin.platform import get_platform
+from verl.utils.distributed.comm_suspend import TorchTransferGroup, nccl_suspend_available
 from verl.utils.distributed.net_utils import get_free_port, is_valid_ipv6_address
-
-try:
-    from unittest.mock import patch
-
-    import ray.util.collective as collective
-
-    with patch("importlib.metadata.distributions", return_value=[]):
-        import cupy as cp
-except ImportError:
-    # Ascend has neither cupy nor ray's NCCL collective. The module must still
-    # import there: HCCLDeltaShardedCheckpointEngine (delta_checkpoint_engine_npu)
-    # subclasses this engine and registers the "delta_sharded" backend on NPU.
-    cp = None
-    collective = None
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
@@ -61,6 +47,8 @@ class MasterMetadata:
     zmq_ip: str
     zmq_port: int
     multi_sender: bool
+    torch_port: int | None = None
+    suspend: bool = False
 
 
 @dataclass
@@ -73,6 +61,9 @@ class WorkerMetadata:
 
     node_id: str
     master: MasterMetadata | None = None
+    supports_torch: bool = False
+    previous_member: tuple[int, int, int] | None = None
+    can_suspend: bool = False
 
 
 class BroadcastOperation:
@@ -80,8 +71,7 @@ class BroadcastOperation:
 
     Args:
         rank (int): The rank of the current process.
-        group_name (str): The name of the NCCL process group.
-        bucket (cp.ndarray | torch.Tensor): The tensor to broadcast.
+        bucket (torch.Tensor): The tensor to broadcast.
         metadata (dict[str, TensorMeta]): The metadata of the tensor.
         socket (zmq.Socket): The zeromq socket to communicate with master.
         topic (str): The topic to subscribe.
@@ -90,18 +80,18 @@ class BroadcastOperation:
     def __init__(
         self,
         rank: int,
-        group_name: str,
-        bucket: cp.ndarray | torch.Tensor,
+        bucket: torch.Tensor,
         metadata: dict[str, TensorMeta],
         socket: zmq.Socket,
         topic: str,
+        transfer: TorchTransferGroup,
     ) -> None:
         self.rank = rank
-        self.group_name = group_name
         self.bucket = bucket
         self.metadata = metadata
         self.socket = socket
         self.topic = topic
+        self.transfer = transfer
 
         loop = asyncio.get_running_loop()
         self._task = loop.run_in_executor(None, self._run)
@@ -117,7 +107,7 @@ class BroadcastOperation:
             self.bucket = self.bucket[: self.metadata["length"]]
 
         # broadcast tensor via NCCL
-        collective.broadcast(self.bucket, src_rank=0, group_name=self.group_name)
+        self.transfer.broadcast(self.bucket)
 
     async def wait_for_complete(self) -> dict[str, TensorMeta]:
         """Wait for the broadcast operation to complete.
@@ -142,9 +132,12 @@ class NCCLCheckpointEngine(CheckpointEngine):
         is_master (bool): Whether the current process is the master process. Defaults to False.
         rollout_dtype (torch.dtype): The dtype of the weights received from rollout workers. Defaults to torch.bfloat16.
         multi_sender (bool): Whether to also admit the source's NVLink-local actor workers into the
-            broadcast group as relays, widening the fan-out at the root. Defaults to False, which
-            keeps the group at one sender (actor rank 0) plus the rollout workers.
+            broadcast group as relays, widening the fan-out at the root. Set False to keep the
+            group at one sender (actor rank 0) plus the rollout workers.
     """
+
+    uses_torch_transfer = True
+    resume_on_payload = False
 
     def __init__(
         self,
@@ -160,6 +153,8 @@ class NCCLCheckpointEngine(CheckpointEngine):
         self.rebuild_group = rebuild_group
         self.rollout_dtype = rollout_dtype
         self.multi_sender = multi_sender
+        self._torch_store = None
+        self._transfer = None
 
         # start zeromq server for broadcasting bucket tensor metadata
         self.is_master = is_master
@@ -176,28 +171,46 @@ class NCCLCheckpointEngine(CheckpointEngine):
         """
         return ray.get_runtime_context().get_node_id()
 
-    def prepare(self) -> WorkerMetadata:
-        # For master process, use cupy instead of torch to avoid memory register error
-        # when `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`.
-        if self.is_master:
-            self.send_buf = cp.zeros(self.bucket_size, dtype=cp.uint8)
-            self.recv_buf = cp.zeros(self.bucket_size, dtype=cp.uint8)
-        else:
-            self.send_buf = torch.zeros(self.bucket_size, dtype=torch.uint8, device="cuda")
-            self.recv_buf = torch.zeros(self.bucket_size, dtype=torch.uint8, device="cuda")
+    def prepare(self, suspend_transfer: bool = False) -> WorkerMetadata:
+        meta = self._prepare_transfer(suspend_transfer, multi_sender=self.multi_sender)
+        self.send_buf = torch.empty(self.bucket_size, dtype=torch.uint8, device="cuda")
+        self.recv_buf = torch.empty_like(self.send_buf)
+        return meta
+
+    def _prepare_transfer(self, suspend_transfer: bool, *, multi_sender: bool) -> WorkerMetadata:
+        """Negotiate the independent transport without allocating the full-weight buckets."""
+        self._suspend = suspend_transfer and not self.rebuild_group and nccl_suspend_available()
+        if self.is_master and self._torch_store is None:
+            self._torch_store = torch.distributed.TCPStore(
+                self.ip, 0, None, True, timeout=timedelta(seconds=120), wait_for_workers=False
+            )
 
         master = (
-            MasterMetadata(zmq_ip=self.ip, zmq_port=self.listen_port, multi_sender=self.multi_sender)
+            MasterMetadata(
+                zmq_ip=self.ip,
+                zmq_port=self.listen_port,
+                multi_sender=multi_sender,
+                torch_port=self._torch_store.port,
+            )
             if self.is_master
             else None
         )
-        return WorkerMetadata(node_id=self.get_node_id(), master=master)
+        previous = (self._torch_store.port, self.rank, self.world_size) if self._transfer is not None else None
+        return WorkerMetadata(self.get_node_id(), master, True, previous, self._suspend)
+
+    def close_transfer(self):
+        if self._transfer is not None:
+            self._transfer.close()
+            self._transfer = None
+        self._torch_store = None
 
     def finalize(self):
         """Destroy the NCCL process group if rebuild_group is True."""
+        if self._transfer is not None and self._suspend:
+            # Both ends have committed. Drain the device before freeing buckets or sleeping the group.
+            self._transfer.transition(True)
         if self.rebuild_group:
-            if self.rank >= 0:
-                collective.destroy_collective_group(self.group_name)
+            self.close_transfer()
             self.rank = None
             self.world_size = None
 
@@ -236,7 +249,8 @@ class NCCLCheckpointEngine(CheckpointEngine):
     def build_topology(cls, actor_wg_world_size: int, rollout_world_size: int, metadata: list[WorkerMetadata]):
         master = metadata[0].master
         assert master is not None, "actor rank 0 must be the checkpoint engine master"
-
+        if any(worker.supports_torch != metadata[0].supports_torch for worker in metadata):
+            raise RuntimeError("Incompatible transfer protocols")
         if master.multi_sender:
             actor_ranks = cls._multi_sender_ranks(actor_wg_world_size, metadata)
         else:
@@ -245,6 +259,14 @@ class NCCLCheckpointEngine(CheckpointEngine):
         # Multi-sender degrades to a single sender when rank 0 has no actor peers on its node.
         num_senders = sum(rank >= 0 for rank in actor_ranks)
         world_size = num_senders + rollout_world_size
+        ranks = actor_ranks + list(range(num_senders, world_size))
+        # Ranks outside the transport only participate in the trainer's export collectives.
+        master.suspend = all(worker.can_suspend for worker, rank in zip(metadata, ranks, strict=True) if rank >= 0)
+        if any(worker.previous_member is not None for worker in metadata):
+            for worker, rank in zip(metadata, ranks, strict=True):
+                expected = (master.torch_port, rank, world_size) if rank >= 0 else None
+                if worker.previous_member != expected:
+                    raise RuntimeError("Persistent transfer group membership changed. Restart with rebuild_group=True.")
         logger.info(
             f"build_topology: {num_senders} of {actor_wg_world_size} actor workers send, world_size {world_size}"
         )
@@ -301,27 +323,37 @@ class NCCLCheckpointEngine(CheckpointEngine):
                 send or relay weights; ranks at or above it consume them.
         """
         self.num_senders = num_senders
-
-        # Actor workers left out of the group are given rank -1.
+        self._suspend = master_metadata.suspend
+        if master_metadata.torch_port is None:
+            raise RuntimeError("Missing rendezvous port for the PyTorch transfer group")
         if rank < 0:
-            self.rank = rank
-            self.world_size = world_size
+            self.rank, self.world_size = rank, world_size
             return
-
-        if self.rebuild_group or not collective.is_group_initialized(self.group_name):
-            collective.init_collective_group(world_size, rank, "nccl", self.group_name)
-            self.rank = rank
-            self.world_size = world_size
-        else:
-            assert self.rank == rank, f"rank {rank} is not equal to self.rank {self.rank}"
-            assert self.world_size == world_size, (
-                f"world_size {world_size} is not equal to self.world_size {self.world_size}"
+        if self._transfer is None:
+            self.rank, self.world_size = rank, world_size
+            if not self.is_master:
+                self._torch_store = torch.distributed.TCPStore(
+                    master_metadata.zmq_ip, master_metadata.torch_port, None, False, timeout=timedelta(seconds=120)
+                )
+            self._transfer = TorchTransferGroup(
+                torch.distributed.PrefixStore(self.group_name, self._torch_store), rank, world_size, get_platform()
             )
-
-        # Only consumers read the bucket metadata stream; relays never touch the payload.
+        elif (self.rank, self.world_size) != (rank, world_size):
+            raise RuntimeError("Persistent transfer group membership changed. Restart with rebuild_group=True.")
         if self.rank >= num_senders:
-            self._connect_zmq_client(master_metadata)
-        collective.barrier(self.group_name)
+            endpoint = (master_metadata.zmq_ip, master_metadata.zmq_port)
+            if getattr(self, "_publisher", None) != endpoint:
+                if hasattr(self, "socket"):
+                    self.socket.close(linger=0)
+                self._connect_zmq_client(master_metadata)
+                self._publisher = endpoint
+        # A held delta group has already done the initial rendezvous. It can receive
+        # a terminal-only update via ZMQ without running an NCCL handshake.
+        if self.resume_on_payload and self._suspend and self._transfer.held is not None:
+            return
+        self._transfer.transition(False)
+        self._transfer.broadcast(torch.zeros(1, device="cuda"))
+        torch.cuda.synchronize()
 
         logger.info(f"init_process_group rank: {self.rank}, world_size: {self.world_size}")
 
@@ -373,8 +405,8 @@ class NCCLCheckpointEngine(CheckpointEngine):
                 torch.cuda.synchronize()
 
                 broadcast_op = BroadcastOperation(
+                    transfer=self._transfer,
                     rank=self.rank,
-                    group_name=self.group_name,
                     bucket=send_buf[:offset],
                     metadata={"bucket_meta": bucket_meta, "is_last": False, "length": offset},
                     socket=self.socket,
@@ -391,7 +423,7 @@ class NCCLCheckpointEngine(CheckpointEngine):
 
             tensor_meta.offset = offset
             bucket_meta[tensor_meta.name] = tensor_meta
-            send_buf[offset : offset + tensor_meta.chunk_size] = cp.asarray(chunk)
+            send_buf[offset : offset + tensor_meta.chunk_size].copy_(chunk)
             offset += tensor_meta.chunk_size
 
             # keep the relays in step: no-op once the bucket's broadcast has already been drained
@@ -404,8 +436,8 @@ class NCCLCheckpointEngine(CheckpointEngine):
         torch.cuda.synchronize()
 
         broadcast_op = BroadcastOperation(
+            transfer=self._transfer,
             rank=self.rank,
-            group_name=self.group_name,
             bucket=send_buf[:offset],
             metadata={"bucket_meta": bucket_meta, "is_last": True, "length": offset},
             socket=self.socket,
@@ -436,13 +468,13 @@ class NCCLCheckpointEngine(CheckpointEngine):
         # a single buffer suffices: nothing reads the bucket, so successive broadcasts can share it
         async for tensor_meta, _ in split_weight_chunks(weights, self.bucket_size, meta_only=True):
             if offset + tensor_meta.chunk_size > self.bucket_size:
-                collective.broadcast(self.recv_buf[:offset], src_rank=0, group_name=self.group_name)
+                self._transfer.broadcast(self.recv_buf[:offset])
                 offset = 0
 
             offset += tensor_meta.chunk_size
 
         # relay last bucket
-        collective.broadcast(self.recv_buf[:offset], src_rank=0, group_name=self.group_name)
+        self._transfer.broadcast(self.recv_buf[:offset])
 
         # wait for the enqueued NCCL kernels, so finalize() cannot free the buffer under them
         torch.cuda.synchronize()
@@ -475,8 +507,8 @@ class NCCLCheckpointEngine(CheckpointEngine):
         # receive first bucket
         start_time = time.time()
         broadcast_op = BroadcastOperation(
+            transfer=self._transfer,
             rank=self.rank,
-            group_name=self.group_name,
             bucket=recv_buf,
             metadata=None,
             socket=self.socket,
@@ -496,8 +528,8 @@ class NCCLCheckpointEngine(CheckpointEngine):
         while not metadata["is_last"]:
             # 1. receive next bucket
             broadcast_op = BroadcastOperation(
+                transfer=self._transfer,
                 rank=self.rank,
-                group_name=self.group_name,
                 bucket=recv_buf,
                 metadata=None,
                 socket=self.socket,

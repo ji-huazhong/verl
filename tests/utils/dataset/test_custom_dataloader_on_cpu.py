@@ -807,6 +807,29 @@ def test_early_exhaustion_finalizes_only_unhandled_completed_steps(
         }
 
 
+def test_early_save_restores_training_comms_and_wakes_pool_for_validation(env):
+    trainer, actor, proxy, events = streaming_fit_trainer(env, batches=2, save_freq=10, test_freq=10)
+    with open_dict(trainer.config.trainer):
+        trainer.config.trainer.enable_comm_suspend = True
+    trainer.checkpoint_manager = Mock(training_idle=True)
+    for method in ("abort_replicas", "sleep_replicas", "update_weights", "resume_generation_replicas"):
+        getattr(trainer.checkpoint_manager, method).side_effect = lambda *args, name=method: events.append(
+            (name, trainer.global_steps)
+        )
+    trainer.fit(proxy)
+    actor.shutdown()
+    assert [name for name, _ in events if name != "profile-stop"] == [
+        "abort_replicas",
+        "sleep_replicas",
+        "save",
+        "update_weights",
+        "resume_generation_replicas",
+        "validate",
+        "abort_replicas",
+        "sleep_replicas",
+    ]
+
+
 @pytest.mark.parametrize("initial_step", [0, 5])
 @pytest.mark.parametrize("val_before_train", [False, True])
 def test_empty_source_does_not_finalize_an_unperformed_update(env, initial_step, val_before_train):

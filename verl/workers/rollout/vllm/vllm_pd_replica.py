@@ -30,6 +30,7 @@ from typing import Any, Optional
 import ray
 from ray.actor import ActorHandle
 
+from verl.utils.distributed.comm_suspend import vllm_suspend_env
 from verl.utils.distributed.device import get_device_name, get_resource_name
 from verl.utils.distributed.net_utils import is_valid_ipv6_address
 from verl.workers.config import HFModelConfig, KVCachePoolConfig, RolloutConfig
@@ -450,6 +451,8 @@ class vLLMPDReplica(vLLMReplica):
         role_overrides = disagg.prefill_engine_kwargs if role == "prefill" else disagg.decode_engine_kwargs
         engine_kwargs = copy.deepcopy(self.config.engine_kwargs)
         engine_kwargs["vllm"] = engine_kwargs.get("vllm") or {}
+        if self.suspend_rollout_comms and role_overrides.get("enable-nccl-comm-suspend") is not None:
+            engine_kwargs["vllm"].pop("enable_nccl_comm_suspend", None)
         engine_kwargs["vllm"].update({key: value for key, value in role_overrides.items() if value is not None})
         if memory_utilization is not None:
             # Explicit role fractions must also win in the final vLLM CLI args.
@@ -469,7 +472,8 @@ class vLLMPDReplica(vLLMReplica):
         env_vars = {
             "RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES": "1",
             "RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES": "1",
-            "NCCL_CUMEM_ENABLE": "1" if self.config.checkpoint_engine.backend == "vllm_nccl_m2n" else "0",
+            "NCCL_CUMEM_ENABLE": "0",
+            **vllm_suspend_env(self.suspend_rollout_comms, engine_kwargs["vllm"]),
             "VLLM_NIXL_SIDE_CHANNEL_HOST": side_channel_host,
             "VLLM_NIXL_SIDE_CHANNEL_PORT": str(side_channel_port),
             # Avoid Mooncake TCP port exhaustion under validation concurrency.
@@ -477,6 +481,8 @@ class vLLMPDReplica(vLLMReplica):
             "VERL_ZMQ_BASE_TRAINER_RANK": str(zmq_base_trainer_rank),
             "VERL_RAY_JOB_ID": job_id,
         }
+        if self.config.checkpoint_engine.backend == "vllm_nccl_m2n":
+            env_vars["NCCL_CUMEM_ENABLE"] = "1"
         pool = self.config.kv_cache_pool
         if pool.enabled:
             env_vars["PYTHONHASHSEED"] = "0"

@@ -347,23 +347,40 @@ class ServerAdapter(BaseRollout):
         flush of the stream.
         """
         assert self._pd_role is None, "delta checkpoint engine does not support PD disaggregation"
-        if self._engine is not None and self._is_server_tp_leader():
-            await self._engine.begin_weight_update()
+        leader = self._engine is not None and self._is_server_tp_leader()
+        failure = None
+        if leader:
+            try:
+                await self._engine.begin_weight_update()
+            except Exception as exc:
+                failure = exc
+        opened = leader and failure is None
         applied = 0
         try:
             for named, is_last in flushes:
-                await self._update_weights_delta_flush(named, flush_cache=is_last)
+                # After an HTTP failure TP0 must still join the remaining gathers and
+                # broadcasts. Otherwise its peers block before the next full sync.
+                req = self._gather_delta_flush(named, flush_cache=is_last)
+                if req is not None and failure is None:
+                    try:
+                        result = await self._engine.update_weights_from_tensor(req)
+                        if isinstance(result, dict) and result.get("success") is False:
+                            raise RuntimeError(f"SGLang rejected a delta flush: {result.get('message')}")
+                    except Exception as exc:
+                        failure = exc
                 applied += 1
-                del named
+                del named, req
         finally:
-            if self._engine is not None and self._is_server_tp_leader():
+            if opened:
                 await self._engine.end_weight_update()
-        if self._engine is not None and self._is_server_tp_leader() and global_steps is not None:
+        if failure is not None:
+            raise failure
+        if leader and global_steps is not None:
             await self.server_actor.set_global_steps.remote(global_steps)
         logger.info("delta apply v=%s flushes=%d (in-place via sglang loader)", global_steps, applied)
 
-    async def _update_weights_delta_flush(self, params_batch, flush_cache: bool) -> None:
-        """Hand one sparse flush to the colocated SGLang server via same-GPU CUDA IPC.
+    def _gather_delta_flush(self, params_batch, flush_cache: bool):
+        """Build the same-GPU CUDA IPC request for one sparse flush on TP0.
 
         SPMD across the replica's CheckpointEngineWorkers: every rank serializes its
         local GPU copy, TP0 gathers the IPC handles and posts one
@@ -399,12 +416,11 @@ class ServerAdapter(BaseRollout):
             (group[0][0], LocalSerializedTensor(values=[part[1] for part in group]))
             for group in zip(*gathered, strict=True)
         ]
-        req = UpdateWeightsFromTensorReqInput(
+        return UpdateWeightsFromTensorReqInput(
             serialized_named_tensors=[MultiprocessingSerializer.serialize(named_tensors) for _ in range(tp_size)],
             load_format=LOADER_FQN,
             flush_cache=flush_cache,
         )
-        await self._engine.update_weights_from_tensor(req)
 
     def wrap_lora_params(self, peft_config: dict, weights: Generator[tuple[str, torch.Tensor]]):
         # peft config
