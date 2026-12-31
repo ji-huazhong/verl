@@ -271,7 +271,8 @@ trainer:
   # Device to run training on (e.g., "cuda", "cpu")
   device: cuda
 
-  # Release idle NCCL buffers when V1 training and rollout share GPUs (sync or colocate_async).
+  # Release idle communication buffers when training and rollout share devices (sync or colocate_async).
+  # Prefer native suspension and fall back to rebuilding supported training backends on PyTorch 2.14+.
   enable_comm_suspend: false
 
   # Deprecated compatibility option; main_ppo always uses V1.

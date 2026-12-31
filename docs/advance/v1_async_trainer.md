@@ -26,30 +26,54 @@ Set the mode with `trainer.v1.trainer_mode`.
 
 ![v1_trainer_timeline](images/v1_trainer/v1_trainer.svg)
 
-### Suspend idle NCCL communicators on shared GPUs
+### Suspend idle communicators on shared devices
 
-Set `trainer.enable_comm_suspend=True` to release NCCL's dynamic GPU buffers during
-the other engine's active phase. The default is off. This applies to NVIDIA GPUs
-in `sync` and `colocate_async` with `actor_rollout_ref.rollout.free_cache_engine=True`.
+Set `trainer.enable_comm_suspend=True` to release idle communication buffers when
+training and rollout share devices. The default is off. This applies to `sync` and
+`colocate_async` with `actor_rollout_ref.rollout.free_cache_engine=True`.
 The switch leaves separate pools, dynamic borrowing, disaggregated prefill/decode
 and weight-transfer communicators unchanged.
 
 | Engine | Communicators |
 | --- | --- |
-| FSDP, VeOmni | Initialized groups from the actor and colocated reference meshes, including a mesh using WORLD |
+| FSDP, FSDP2, VeOmni | Initialized groups from the actor and colocated reference meshes, including a mesh using WORLD |
 | Megatron | Initialized model-parallel collective groups from Megatron Core |
-| vLLM | Native `enable_nccl_comm_suspend` with sleep mode and `naive` or `vllm_ipc`. Explicit engine options take precedence. |
+| vLLM on NVIDIA | Native `enable_nccl_comm_suspend` with sleep mode and `naive` or `vllm_ipc`. Explicit engine options take precedence. |
 
 With SGLang and `naive`, only training groups can suspend. SGLang keeps its
 existing memory management and its NCCL communicators stay active.
 
-Training communicator suspension requires PyTorch 2.12 or later with NCCL
-`suspend`, `resume` and `memory_stats` support, Gloo, and NCCL 2.29.7 or later.
-verl uses `torch.distributed.get_backend_impl` when available and falls back to
-`ProcessGroup._get_backend` on PyTorch 2.12 and 2.13.
-Leave cuMem and the NCCL memory manager enabled.
-Use a vLLM build with native suspend support (0.30+). Unsupported or cold groups stay
-active. The trainer never warms up a communicator solely to suspend it.
+Before creating WORLD, verl selects one implementation of `suspend()` and
+`resume()` for training. Cold groups stay active. A group reporting zero
+suspendable bytes never triggers a switch to another implementation.
+
+- On NVIDIA, verl prefers native suspension with Gloo, NCCL 2.29.7 or later,
+  cuMem, the NCCL memory manager, and a PyTorch build exposing `suspend`,
+  `resume` and `memory_stats` (available since PyTorch 2.12). It uses
+  `torch.distributed.get_backend_impl` when available and falls back to
+  `ProcessGroup._get_backend` on PyTorch 2.12 and 2.13.
+- When native support is unavailable, including on ROCm and Ascend, verl
+  checks for PyTorch 2.14+ with Gloo and an extended c10d backend factory.
+  This experimental fallback preserves the process group and CPU backend.
+  It shuts down the idle device backend and rebuilds it with a fresh store
+  prefix on resume. A small all-reduce checks each restored group.
+- Training communication stays active if neither implementation is available
+  or `TORCH_DISTRIBUTED_DEBUG=DETAIL` wraps the device backend. Rollout
+  suspension is independent and requires vLLM 0.30+ on NVIDIA.
+
+The training worker collects groups from the actor and reference model's
+meshes or Megatron Core parallel state, including WORLD when managed by the
+worker. Each group must have run a device collective and be reported by all
+members. Aliases count once. Unused groups, P2P-only groups, and groups using
+an explicit unmanaged backend or custom options stay active. A worker shared
+with a separate role such as a critic disables reconstruction.
+
+Use this path only with training code that waits on asynchronous work via
+`wait()` or `get_future()`. PyTorch's Python backend wrapper does not preserve
+`Work.is_completed()` polling. Avoid graph capture, persistent communication
+buffer registrations and extensions that cache a raw backend or require an
+exact backend name. Leave FlagCX, HCCL rank tables, subcommunicators and
+zero-copy mode disabled for reconstruction.
 
 Training groups can sleep during rollout initialization. In each step the trainer
 finishes weight export and offload before suspending its groups, then restores the
@@ -59,7 +83,8 @@ the workers after a failed transition.
 
 Set `VERL_LOGGING_LEVEL=INFO` and check `comm_suspend` events for both directions.
 `suspendable_bytes` measures NCCL buffers, and other allocations can affect the
-change in free GPU memory. Compare step time and peak memory with the switch off
+change in free GPU memory. Rebuilt backends report `suspendable_bytes=None`.
+Compare step time and peak memory with the switch off
 on the same workload before increasing the cache budget.
 
 ## The V1 Training Loop

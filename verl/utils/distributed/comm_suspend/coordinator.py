@@ -16,27 +16,44 @@
 import logging
 import os
 import time
-from dataclasses import dataclass
 from datetime import timedelta
 
 import torch.distributed as dist
 
-from verl.plugin.platform import CommSuspendHandle, get_platform
+from .base import CommSuspendHandle, CommSuspendPlan
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 
-@dataclass(frozen=True)
-class CommSuspendPlan:
-    """Which engines may suspend idle communicators for a rollout pool."""
+def _can_reload_training_comms(config, actor_role: str) -> bool:
+    """Check every engine that will share the hybrid worker's device backend."""
+    if actor_role not in ("actor_rollout", "actor_rollout_ref"):
+        return False
+    roles = (config.actor, config.ref) if actor_role == "actor_rollout_ref" else (config.actor,)
+    for role in roles:
+        if role.strategy not in ("fsdp", "fsdp2", "veomni", "megatron"):
+            return False
+        if role.strategy == "megatron":
+            # Registered buffers and captured collectives retain the original communicator.
+            ddp = role.megatron.get("override_ddp_config") or {}
+            transformer = role.megatron.get("override_transformer_config") or {}
+            if (
+                ddp.get("nccl_ub")
+                or transformer.get("cuda_graph_impl", "none") != "none"
+                or transformer.get("enable_cuda_graph")
+                or transformer.get("external_cuda_graph")
+            ):
+                return False
+    return True
 
-    training: bool = False
-    rollout: bool = False
 
-
-def resolve_comm_suspend_plan(config, *, pool: str, backend: str) -> CommSuspendPlan:
+def resolve_comm_suspend_plan(
+    config, *, pool: str, backend: str, actor_role: str = "actor_rollout", shared_worker: bool = False
+) -> CommSuspendPlan:
     """Allow suspension when training and rollout take turns on the same devices."""
+    from verl.plugin.platform import get_platform
+
     trainer = config.get("trainer", {})
     if not trainer.get("enable_comm_suspend", False) or pool != "hybrid":
         return CommSuspendPlan()
@@ -55,8 +72,13 @@ def resolve_comm_suspend_plan(config, *, pool: str, backend: str) -> CommSuspend
         return CommSuspendPlan()
 
     platform = get_platform()
+    mode = platform.training_comm_mode()
+    # A colocated critic can already own WORLD and is outside the actor/ref coordinator.
+    if mode == "reloadable" and (shared_worker or not _can_reload_training_comms(config.actor_rollout_ref, actor_role)):
+        logger.warning("Training communicator reload disabled for shared workers or unsupported engines")
+        mode = None
     return CommSuspendPlan(
-        training=platform.supports_training_comm_suspend(),
+        training=mode,
         rollout=platform.supports_rollout_comm_suspend(rollout.name, backend),
     )
 
@@ -169,11 +191,19 @@ class TrainingCommCoordinator:
             if handle.handle_key in seen:
                 continue
             seen.add(handle.handle_key)
-            key = (pg.group_name, tuple(dist.get_process_group_ranks(pg)))
+            key = (pg.group_name, tuple(dist.get_process_group_ranks(pg)), getattr(handle, "generation", 0))
             candidates[key] = handle
         return candidates
 
-    def transition(self, suspend, groups=()):
+    def suspend(self, groups):
+        """Suspend the live training groups reported by all their members."""
+        self._transition(True, groups)
+
+    def resume(self):
+        """Resume exactly the groups held by the last successful suspend."""
+        self._transition(False)
+
+    def _transition(self, suspend, groups=()):
         if self.failed:
             raise RuntimeError("Cannot reuse a failed communication group. Restart all workers.")
         if self.idle == suspend:
@@ -194,6 +224,8 @@ class TrainingCommCoordinator:
             for key in keys:
                 members.setdefault(key, set()).add(rank)
         incomplete = {key for key, ready in members.items() if ready != set(key[1])}
+        if incomplete:
+            logger.debug("Incomplete %s communicator membership: %s", self.domain, incomplete)
         if incomplete and not suspend:
             raise RuntimeError(f"Inconsistent resume set for {incomplete}")
         local_plan = candidates.keys() - incomplete

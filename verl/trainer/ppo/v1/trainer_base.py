@@ -359,9 +359,29 @@ class PPOTrainer(ABC):
             self.critic_wg.set_loss_fn(value_loss_)
             logger.info("critic model engine initialized")
 
-        # 6. initialize actor and ref model engine
+        # 6. Resolve the hybrid plan before the first actor/ref engine creates WORLD.
+        from verl.workers.rollout.replica import resolve_hybrid_weight_sync_backend
+
+        plan = None
+        if getattr(self, "_enable_hybrid_replicas", True):
+            actor_hf_config = self.__dict__.get("_workload_hf_configs", {}).get("actor")
+            hybrid_backend = resolve_hybrid_weight_sync_backend(
+                self.config.actor_rollout_ref.rollout,
+                actor_hf_config if actor_hf_config is not None else self.config.actor_rollout_ref.model,
+            )
+            plan = resolve_comm_suspend_plan(
+                self.config,
+                pool=LLMServerManager.HYBRID_POOL,
+                backend=hybrid_backend,
+                actor_role=str(actor_role),
+                shared_worker=len(self.resource_pool_to_cls[actor_rollout_resource_pool]) > 1,
+            )
+
         self.actor_rollout_wg = all_wg[str(actor_role)]
-        self.actor_rollout_wg.init_model()
+        if plan and plan.training:
+            self.actor_rollout_wg.init_model(comm_suspend_mode=plan.training)
+        else:
+            self.actor_rollout_wg.init_model()
         logger.info("actor and ref model engine initialized")
 
         if self.use_reference_policy and not self.ref_in_actor:
@@ -401,20 +421,9 @@ class PPOTrainer(ABC):
         pending_pools += self._start_pools_before_checkpoint()
 
         # 10. initialize checkpoint engine manager
-        from verl.workers.rollout.replica import resolve_hybrid_weight_sync_backend
-
-        checkpoint_engine_config = omega_conf_to_dataclass(self.config.actor_rollout_ref.rollout.checkpoint_engine)
-        actor_hf_config = self.__dict__.get("_workload_hf_configs", {}).get("actor")
-        checkpoint_engine_config.backend = resolve_hybrid_weight_sync_backend(
-            self.config.actor_rollout_ref.rollout,
-            actor_hf_config if actor_hf_config is not None else self.config.actor_rollout_ref.model,
-        )
-        # Trainers that set ``_enable_hybrid_replicas = False`` (separate_async with
-        # hybrid_rollout.enable_switch=False) get no hybrid pool on the training GPUs.
-        if getattr(self, "_enable_hybrid_replicas", True):
-            plan = resolve_comm_suspend_plan(
-                self.config, pool=LLMServerManager.HYBRID_POOL, backend=checkpoint_engine_config.backend
-            )
+        if plan is not None:
+            checkpoint_engine_config = omega_conf_to_dataclass(self.config.actor_rollout_ref.rollout.checkpoint_engine)
+            checkpoint_engine_config.backend = hybrid_backend
             with _profile_with_idle_training(self.actor_rollout_wg, plan.training):
                 hybrid_pool = self.llm_server_manager.init_hybrid_pool.remote(
                     worker_handles=self.actor_rollout_wg.workers,

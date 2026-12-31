@@ -71,25 +71,35 @@ def main():
         parser.add_argument(f"--{key}", type=int, default=1)
     args = parser.parse_args()
     platform = get_platform()
-    if not platform.supports_training_comm_suspend():
+    mode = platform.training_comm_mode()
+    if mode is None:
         raise RuntimeError(f"Training communicator suspension is unavailable on {platform.vendor_name}")
-    backend = platform.communication_backend_name()
+    device_backend = platform.prepare_training_comm_backend(mode)
+    if mode == "reloadable":
+        assert device_backend, "Missing reloadable training backend"
+    else:
+        device_backend = platform.communication_backend_name()
+    backend = f"cpu:gloo,{platform.device_name}:{device_backend}"
     platform.set_device(int(os.environ["LOCAL_RANK"]))
     device = torch.device(platform.device_name, platform.current_device())
     dist.init_process_group(backend, timeout=timedelta(seconds=180))
     try:
-        unique = {pg.group_name: pg for pg in topology(args) if pg.size() > 1 and dist.get_backend(pg) == backend}
+        unique = {
+            pg.group_name: pg
+            for pg in topology(args)
+            if pg.size() > 1 and f"{platform.device_name}:{device_backend}" in dist.get_backend_config(pg).split(",")
+        }
         groups = [unique[key] for key in sorted(unique)]
         assert groups, "No groups discovered"
         check_collectives(groups, device)
         ctrl = TrainingCommCoordinator(platform)
         for cycle in range(2):
             before = platform.device_module.mem_get_info()[0]
-            ctrl.transition(True, groups)
+            ctrl.suspend(groups)
             released = platform.device_module.mem_get_info()[0] - before
             count = len(ctrl.held)
             assert count == len(groups), (count, len(groups))
-            ctrl.transition(False)
+            ctrl.resume()
             assert not ctrl.held
             check_collectives(groups, device)
             print(

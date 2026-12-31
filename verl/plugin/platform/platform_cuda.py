@@ -15,38 +15,24 @@ import torch.cuda
 import torch.distributed as dist
 from packaging.version import InvalidVersion, Version
 
-from .platform_base import CommSuspendHandle, CommSuspendStats, PlatformBase
+from .platform_base import CommSuspendHandle, PlatformBase, TrainingCommMode
 from .platform_manager import PlatformRegistry
-
-try:
-    from torch.distributed import get_backend_impl
-except ImportError:
-    # PyTorch 2.12 expose NCCL suspend before the public backend lookup.
-    def get_backend_impl(pg, *, device):
-        return pg._get_backend(device)
 
 
 def _nccl_memory_enabled() -> bool:
     return os.getenv("NCCL_CUMEM_ENABLE") != "0" and os.getenv("NCCL_DISABLE_MEM_MANAGER") != "1"
 
 
-class _NCCLCommSuspendHandle:
-    def __init__(self, backend):
-        self._backend = backend
+def _nccl_has_comm_offload() -> bool:
+    from verl.utils.distributed.comm_suspend.native import NativeCommSuspendHandle
 
-    @property
-    def handle_key(self):
-        return self._backend
-
-    def suspend(self) -> None:
-        self._backend.suspend()
-
-    def resume(self) -> None:
-        self._backend.resume()
-
-    def stats(self) -> CommSuspendStats:
-        stats = self._backend.memory_stats()
-        return CommSuspendStats(suspended=bool(stats["suspended"]), suspendable_bytes=stats["suspend"])
+    if not NativeCommSuspendHandle.is_supported(getattr(dist, "ProcessGroupNCCL", None)):
+        return False
+    # NCCL_HAS_COMM_OFFLOAD is gated on NCCL 2.29.7. Older builds can expose stubs.
+    try:
+        return torch.cuda.nccl.version()[:3] >= (2, 29, 7)
+    except (AttributeError, RuntimeError):
+        return False
 
 
 @PlatformRegistry.register(platform="nvidia")
@@ -189,9 +175,30 @@ class PlatformCUDA(PlatformBase):
     # Collective communication
     # ------------------------------------------------------------------
 
-    def supports_training_comm_suspend(self) -> bool:
-        # The driver can run without a visible GPU. Check the actual collective on the worker.
-        return self.communication_backend_name() == "nccl" and _nccl_memory_enabled()
+    def training_comm_mode(self) -> TrainingCommMode | None:
+        # Ray drivers may have no visible devices. Probe the build without initializing a GPU.
+        if (
+            self.communication_backend_name() != "nccl"
+            or not dist.is_nccl_available()
+            or not dist.is_gloo_available()
+            or os.getenv("TORCH_DIST_USE_NCCL2") == "1"
+            or dist.get_debug_level() == dist.DebugLevel.DETAIL
+            or getattr(dist.distributed_c10d, "_use_torchcomms_enabled", lambda: False)()
+        ):
+            return None
+        # RCCL exposes the NCCL methods but does not release the collective buffers.
+        if torch.version.hip is None and _nccl_memory_enabled() and _nccl_has_comm_offload():
+            return "native"
+        from verl.utils.distributed.comm_suspend.reloadable import ReloadableCommSuspendHandle
+
+        return "reloadable" if ReloadableCommSuspendHandle.is_supported("nccl") else None
+
+    def prepare_training_comm_backend(self, mode: TrainingCommMode) -> str | None:
+        if mode != "reloadable":
+            return None
+        from verl.utils.distributed.comm_suspend.reloadable import ReloadableCommSuspendHandle
+
+        return ReloadableCommSuspendHandle.register("nccl", self.device_name)
 
     def supports_rollout_comm_suspend(self, rollout_name: str, backend: str) -> bool:
         return rollout_name == "vllm" and backend in ("naive", "vllm_ipc") and _nccl_memory_enabled()
@@ -227,30 +234,26 @@ class PlatformCUDA(PlatformBase):
         return result, env
 
     def get_comm_suspend_handle(self, pg) -> CommSuspendHandle | None:
-        cls = getattr(dist, "ProcessGroupNCCL", None)
-        if not self.supports_training_comm_suspend() or not all(
-            hasattr(cls, name) for name in ("suspend", "resume", "memory_stats")
-        ):
+        if pg is None:
             return None
-        # WORLD can have both a Gloo CPU backend and an NCCL device backend.
+        # Dispatch by the backend installed at creation. A cold native group stays native.
         if "cuda:nccl" not in dist.get_backend_config(pg).split(","):
+            from verl.utils.distributed.comm_suspend.reloadable import ReloadableCommSuspendHandle
+
+            return ReloadableCommSuspendHandle.from_process_group(pg, self.device_name)
+        if self.training_comm_mode() != "native":
             return None
+        from verl.utils.distributed.comm_suspend.native import NativeCommSuspendHandle
+
         device = torch.device(self.device_name, self.current_device())
-        backend = get_backend_impl(pg, device=device)
-        if not isinstance(backend, cls):
-            return None
-        handle = _NCCLCommSuspendHandle(backend)
         try:
-            # Lazy and P2P-only groups have no collective. Never warm them up here.
-            stats = handle.stats()
+            return NativeCommSuspendHandle.from_process_group(pg, device, backend_type=dist.ProcessGroupNCCL)
         except RuntimeError as exc:
+            # Lazy and P2P-only groups can have no NCCL collective yet.
             unavailable = ("NCCL communicator not initialized", "requires NCCL", "MemStats not supported")
             if any(msg in str(exc) for msg in unavailable):
                 return None
             raise
-        if stats.suspended:
-            raise RuntimeError("An idle communicator is already suspended by another owner")
-        return handle if stats.suspendable_bytes else None
 
     def get_collective_module(self) -> Any:
         try:

@@ -548,7 +548,7 @@ def test_ipc_suspends_after_export_and_resumes_after_rollout_sleep():
         config=CheckpointEngineConfig(backend="vllm_ipc"),
         actor_wg=Actor(events),
         replicas=[Replica(events, events, "r0", 2)],
-        comm_plan=CommSuspendPlan(training=True, rollout=True),
+        comm_plan=CommSuspendPlan(training="native", rollout=True),
     )
     try:
         mgr.update_weights(global_steps=7)
@@ -578,7 +578,7 @@ def test_ipc_partial_suspend_failure_blocks_weight_export():
         config=CheckpointEngineConfig(backend="vllm_ipc"),
         actor_wg=Actor(events),
         replicas=[_FakeReplica(events, events, "r0", 2)],
-        comm_plan=CommSuspendPlan(training=True, rollout=True),
+        comm_plan=CommSuspendPlan(training="native", rollout=True),
     )
     try:
         with pytest.raises(RuntimeError, match="partial suspend"):

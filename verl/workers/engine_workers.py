@@ -31,7 +31,7 @@ from tensordict import TensorDict
 from torch.distributed.device_mesh import init_device_mesh
 
 from verl.checkpoint_engine import CheckpointEngineRegistry
-from verl.plugin.platform import get_platform
+from verl.plugin.platform import TrainingCommMode, get_platform
 from verl.single_controller.base import Worker
 from verl.single_controller.base.decorator import Dispatch, make_nd_compute_dataproto_dispatch_fn, register
 from verl.trainer.distillation import distillation_ppo_loss, is_distillation_enabled
@@ -530,6 +530,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         self.actor: TrainingWorker | None = None
         self.ref: TrainingWorker | None = None
         self._training_comms = None
+        self._training_world = None
         self._training_comms_lock = threading.Lock()
         self.rollout: BaseRollout = None
         assert self.role in ["actor", "rollout", "ref", "actor_rollout", "actor_rollout_ref"]
@@ -602,9 +603,26 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         self.actor.to(device=device, model=model, optimizer=optimizer, grad=grad)
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
-    def init_model(self):
+    def init_model(self, comm_suspend_mode: TrainingCommMode | None = None):
         model_config: HFModelConfig = omega_conf_to_dataclass(self.config.model)
         liger_capacity = _plan_liger_flsce_capacity(self.config, self.role)
+
+        # Both inner TrainingWorkers reuse WORLD. Select its device backend before the first one starts.
+        if comm_suspend_mode is not None:
+            platform = get_platform()
+            local_mode = platform.training_comm_mode()
+            if local_mode != comm_suspend_mode:
+                raise RuntimeError(
+                    f"Training communicator mode mismatch: trainer={comm_suspend_mode}, worker={local_mode}"
+                )
+            backend = platform.prepare_training_comm_backend(comm_suspend_mode)
+            if comm_suspend_mode == "reloadable" and not backend:
+                raise RuntimeError("Reloadable training communication requires a registered device backend")
+            if backend is not None:
+                if torch.distributed.is_initialized():
+                    raise RuntimeError("Cannot change the training communication backend after WORLD is initialized")
+                initialize_global_process_group_ray(backend=f"cpu:gloo,{platform.device_name}:{backend}")
+                self._training_world = torch.distributed.group.WORLD
 
         # 1. build reference model
         if "ref" in self.role:
@@ -859,24 +877,25 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         await asyncio.to_thread(transition)
 
     def _transition_training_comms(self, idle: bool):
+        if not idle:
+            if self._training_comms is not None:
+                self._training_comms.resume()
+            return
         if self._training_comms is None:
-            if not idle:
-                return
-            if not torch.distributed.is_gloo_available():
-                if self.rank == 0:
-                    logger.warning("Training communication suspend requires a Gloo control group")
-                return
             # Even ranks without a live handle must take part in the Gloo preflight.
             self._training_comms = TrainingCommCoordinator(get_platform())
+
         # TODO(hz): If the trainer switches to FusedWorker, include self.get_fused_worker_by_name("critic")
         # so the coordinator can suspend colocated critic groups and deduplicate shared communicators.
-        groups = (
-            pg
-            for worker in (self.actor, self.ref)
-            if worker is not None
-            for pg in worker.engine.iter_training_process_groups()
-        )
-        self._training_comms.transition(idle, groups)
+        def groups():
+            for worker in (self.actor, self.ref):
+                if worker is not None:
+                    yield from worker.engine.iter_training_process_groups()
+            # PP and unsharded DP may also use WORLD outside the engine's named groups.
+            if self._training_world is not None:
+                yield self._training_world
+
+        self._training_comms.suspend(groups())
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL, blocking=False)
     @DistProfiler.annotate(color="orange", role="update_weights")

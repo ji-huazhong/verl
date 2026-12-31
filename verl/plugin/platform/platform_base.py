@@ -12,32 +12,13 @@ import abc
 import os
 import shutil
 import subprocess
-from collections.abc import Hashable
 from contextlib import contextmanager
-from dataclasses import dataclass
 from types import ModuleType
-from typing import Any, Callable, Optional, Protocol
+from typing import Any, Callable, Optional
 
+from verl.utils.distributed.comm_suspend.base import CommSuspendHandle, CommSuspendStats, TrainingCommMode
 
-@dataclass(frozen=True)
-class CommSuspendStats:
-    """Current communicator state. Some backends cannot report buffer sizes."""
-
-    suspended: bool
-    suspendable_bytes: int | None = None
-
-
-class CommSuspendHandle(Protocol):
-    """An initialized collective that can release and restore its buffers."""
-
-    @property
-    def handle_key(self) -> Hashable:
-        """Stable process-local identity shared by all aliases of this communicator."""
-        ...
-
-    def suspend(self) -> None: ...
-    def resume(self) -> None: ...
-    def stats(self) -> CommSuspendStats: ...
+__all__ = ["CommSuspendHandle", "CommSuspendStats", "PlatformBase", "TrainingCommMode"]
 
 
 class PlatformBase(abc.ABC):
@@ -313,9 +294,13 @@ class PlatformBase(abc.ABC):
     # Collective communication
     # ------------------------------------------------------------------
 
-    def supports_training_comm_suspend(self) -> bool:
-        """Whether training workers may suspend idle communicators on this platform."""
-        return False
+    def training_comm_mode(self) -> TrainingCommMode | None:
+        """Select native suspension, device backend reconstruction, or neither before creating WORLD."""
+        return None
+
+    def prepare_training_comm_backend(self, mode: TrainingCommMode) -> str | None:
+        """Return an optional device backend alias before creating WORLD."""
+        return None
 
     def supports_rollout_comm_suspend(self, rollout_name: str, backend: str) -> bool:
         """Whether this rollout engine and weight transfer backend support suspension."""
