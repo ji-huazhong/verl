@@ -31,12 +31,12 @@ from tensordict import TensorDict
 from torch.distributed.device_mesh import init_device_mesh
 
 from verl.checkpoint_engine import CheckpointEngineRegistry
-from verl.plugin.platform import TrainingCommMode, get_platform
+from verl.plugin.platform import get_platform
 from verl.single_controller.base import Worker
 from verl.single_controller.base.decorator import Dispatch, make_nd_compute_dataproto_dispatch_fn, register
 from verl.trainer.distillation import distillation_ppo_loss, is_distillation_enabled
 from verl.trainer.ppo.score_centering import score_centering_ppo_loss
-from verl.utils.distributed.comm_suspend import TrainingCommCoordinator
+from verl.utils.distributed.comm_suspend import CommSuspendRegistry, TrainingCommCoordinator, TrainingCommMode
 from verl.utils.distributed.device import get_device_name, get_torch_device, set_expandable_segments
 from verl.utils.distributed.distributed import initialize_global_process_group_ray, set_numa_affinity
 from verl.utils.logger.metric import Metric
@@ -615,9 +615,8 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 raise RuntimeError(
                     f"Training communicator mode mismatch: trainer={comm_suspend_mode}, worker={local_mode}"
                 )
-            backend = platform.prepare_training_comm_backend(comm_suspend_mode)
-            if comm_suspend_mode == "reloadable" and not backend:
-                raise RuntimeError("Reloadable training communication requires a registered device backend")
+            handle_cls = CommSuspendRegistry.get(comm_suspend_mode)
+            backend = handle_cls.register_backend(platform.communication_backend_name(), platform.device_name)
             if backend is not None:
                 if torch.distributed.is_initialized():
                     raise RuntimeError("Cannot change the training communication backend after WORLD is initialized")

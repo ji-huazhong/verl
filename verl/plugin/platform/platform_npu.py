@@ -9,7 +9,9 @@ from typing import Any, Optional
 
 import torch
 
-from .platform_base import CommSuspendHandle, PlatformBase, TrainingCommMode
+from verl.utils.distributed import comm_suspend
+
+from .platform_base import PlatformBase
 from .platform_manager import PlatformRegistry
 
 logger = logging.getLogger(__name__)
@@ -129,7 +131,7 @@ class PlatformNPU(PlatformBase):
     def communication_backend_name(self) -> str:
         return "flagcx" if os.getenv("USE_FLAGCX", "0").lower() in ["1", "true"] else "hccl"
 
-    def training_comm_mode(self) -> TrainingCommMode | None:
+    def training_comm_mode(self) -> comm_suspend.TrainingCommMode | None:
         # Subcommunicators and persistent memory registrations can outlive the device backend.
         if (
             self.communication_backend_name() != "hccl"
@@ -143,14 +145,7 @@ class PlatformNPU(PlatformBase):
 
         return "reloadable" if ReloadableCommSuspendHandle.is_supported("hccl") else None
 
-    def prepare_training_comm_backend(self, mode: TrainingCommMode) -> str | None:
-        if mode != "reloadable":
-            return None
-        from verl.utils.distributed.comm_suspend.reloadable import ReloadableCommSuspendHandle
-
-        return ReloadableCommSuspendHandle.register("hccl", self.device_name)
-
-    def get_comm_suspend_handle(self, pg) -> CommSuspendHandle | None:
+    def get_comm_suspend_handle(self, pg) -> comm_suspend.CommSuspendHandle | None:
         from verl.utils.distributed.comm_suspend.reloadable import ReloadableCommSuspendHandle
 
         return ReloadableCommSuspendHandle.from_process_group(pg, self.device_name)

@@ -26,7 +26,12 @@ import torch
 import torch.distributed as dist
 
 from verl.plugin.platform import get_platform
-from verl.utils.distributed.comm_suspend import TrainingCommCoordinator, iter_megatron_groups, iter_veomni_groups
+from verl.utils.distributed.comm_suspend import (
+    CommSuspendRegistry,
+    TrainingCommCoordinator,
+    iter_megatron_groups,
+    iter_veomni_groups,
+)
 
 
 def topology(args):
@@ -74,11 +79,9 @@ def main():
     mode = platform.training_comm_mode()
     if mode is None:
         raise RuntimeError(f"Training communicator suspension is unavailable on {platform.vendor_name}")
-    device_backend = platform.prepare_training_comm_backend(mode)
-    if mode == "reloadable":
-        assert device_backend, "Missing reloadable training backend"
-    else:
-        device_backend = platform.communication_backend_name()
+    default_backend = platform.communication_backend_name()
+    handle_cls = CommSuspendRegistry.get(mode)
+    device_backend = handle_cls.register_backend(default_backend, platform.device_name) or default_backend
     backend = f"cpu:gloo,{platform.device_name}:{device_backend}"
     platform.set_device(int(os.environ["LOCAL_RANK"]))
     device = torch.device(platform.device_name, platform.current_device())

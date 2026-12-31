@@ -16,9 +16,7 @@ from contextlib import contextmanager
 from types import ModuleType
 from typing import Any, Callable, Optional
 
-from verl.utils.distributed.comm_suspend.base import CommSuspendHandle, CommSuspendStats, TrainingCommMode
-
-__all__ = ["CommSuspendHandle", "CommSuspendStats", "PlatformBase", "TrainingCommMode"]
+from verl.utils.distributed import comm_suspend
 
 
 class PlatformBase(abc.ABC):
@@ -294,12 +292,8 @@ class PlatformBase(abc.ABC):
     # Collective communication
     # ------------------------------------------------------------------
 
-    def training_comm_mode(self) -> TrainingCommMode | None:
+    def training_comm_mode(self) -> comm_suspend.TrainingCommMode | None:
         """Select native suspension, device backend reconstruction, or neither before creating WORLD."""
-        return None
-
-    def prepare_training_comm_backend(self, mode: TrainingCommMode) -> str | None:
-        """Return an optional device backend alias before creating WORLD."""
         return None
 
     def supports_rollout_comm_suspend(self, rollout_name: str, backend: str) -> bool:
@@ -310,7 +304,7 @@ class PlatformBase(abc.ABC):
         """Return a hybrid pool config and server env overrides without mutating the shared config."""
         return rollout_config, {}
 
-    def get_comm_suspend_handle(self, pg) -> CommSuspendHandle | None:
+    def get_comm_suspend_handle(self, pg) -> comm_suspend.CommSuspendHandle | None:
         """Return a handle for a live collective without initializing a new one."""
         return None
 

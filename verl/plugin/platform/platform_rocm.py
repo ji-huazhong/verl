@@ -13,7 +13,8 @@ import shutil
 
 import torch
 
-from .platform_base import TrainingCommMode
+from verl.utils.distributed import comm_suspend
+
 from .platform_cuda import PlatformCUDA
 from .platform_manager import PlatformRegistry
 
@@ -59,7 +60,7 @@ class PlatformROCm(PlatformCUDA):
                 return True
         return torch.cuda.is_available()
 
-    def training_comm_mode(self) -> TrainingCommMode | None:
+    def training_comm_mode(self) -> comm_suspend.TrainingCommMode | None:
         return super().training_comm_mode() if torch.version.hip is not None else None
 
     def supports_rollout_comm_suspend(self, rollout_name: str, backend: str) -> bool:

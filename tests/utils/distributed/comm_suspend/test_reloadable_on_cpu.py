@@ -20,14 +20,15 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from verl.plugin.platform.platform_base import PlatformBase
-from verl.utils.distributed.comm_suspend import TrainingCommCoordinator, iter_groups
-from verl.utils.distributed.comm_suspend.reloadable import ReloadableCommSuspendHandle
+from verl.utils.distributed.comm_suspend import CommSuspendRegistry, TrainingCommCoordinator, iter_groups
 
 
 class _GlooPlatform:
     device_name = "cpu"
 
     def get_comm_suspend_handle(self, pg):
+        from verl.utils.distributed.comm_suspend.reloadable import ReloadableCommSuspendHandle
+
         return ReloadableCommSuspendHandle.from_process_group(pg, self.device_name)
 
     def synchronize(self):
@@ -45,7 +46,7 @@ def _check_collectives(pg, rank, step):
 
 def _worker(rank, rendezvous):
     platform = _GlooPlatform()
-    backend = ReloadableCommSuspendHandle.register("gloo", "cpu")
+    backend = CommSuspendRegistry.get("reloadable").register_backend("gloo", "cpu")
     timeout = timedelta(seconds=45)
     dist.init_process_group(backend, init_method=rendezvous, rank=rank, world_size=2, timeout=timeout)
     try:
@@ -88,6 +89,9 @@ def _worker(rank, rendezvous):
         dist.destroy_process_group()
 
 
-@pytest.mark.skipif(not ReloadableCommSuspendHandle.is_supported("gloo"), reason="Requires PyTorch 2.14+")
 def test_reloadable_world_and_subgroups(tmp_path):
+    from verl.utils.distributed.comm_suspend.reloadable import ReloadableCommSuspendHandle
+
+    if not ReloadableCommSuspendHandle.is_supported("gloo"):
+        pytest.skip("Requires PyTorch 2.14+")
     mp.spawn(_worker, args=((tmp_path / "gloo").as_uri(),), nprocs=2)

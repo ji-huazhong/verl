@@ -15,7 +15,9 @@ import torch.cuda
 import torch.distributed as dist
 from packaging.version import InvalidVersion, Version
 
-from .platform_base import CommSuspendHandle, PlatformBase, TrainingCommMode
+from verl.utils.distributed import comm_suspend
+
+from .platform_base import PlatformBase
 from .platform_manager import PlatformRegistry
 
 
@@ -175,7 +177,7 @@ class PlatformCUDA(PlatformBase):
     # Collective communication
     # ------------------------------------------------------------------
 
-    def training_comm_mode(self) -> TrainingCommMode | None:
+    def training_comm_mode(self) -> comm_suspend.TrainingCommMode | None:
         # Ray drivers may have no visible devices. Probe the build without initializing a GPU.
         if (
             self.communication_backend_name() != "nccl"
@@ -192,13 +194,6 @@ class PlatformCUDA(PlatformBase):
         from verl.utils.distributed.comm_suspend.reloadable import ReloadableCommSuspendHandle
 
         return "reloadable" if ReloadableCommSuspendHandle.is_supported("nccl") else None
-
-    def prepare_training_comm_backend(self, mode: TrainingCommMode) -> str | None:
-        if mode != "reloadable":
-            return None
-        from verl.utils.distributed.comm_suspend.reloadable import ReloadableCommSuspendHandle
-
-        return ReloadableCommSuspendHandle.register("nccl", self.device_name)
 
     def supports_rollout_comm_suspend(self, rollout_name: str, backend: str) -> bool:
         return rollout_name == "vllm" and backend in ("naive", "vllm_ipc") and _nccl_memory_enabled()
@@ -233,7 +228,7 @@ class PlatformCUDA(PlatformBase):
         env = {"NCCL_CUMEM_ENABLE": os.getenv("NCCL_CUMEM_ENABLE", "1")} if enabled else {}
         return result, env
 
-    def get_comm_suspend_handle(self, pg) -> CommSuspendHandle | None:
+    def get_comm_suspend_handle(self, pg) -> comm_suspend.CommSuspendHandle | None:
         if pg is None:
             return None
         # Dispatch by the backend installed at creation. A cold native group stays native.

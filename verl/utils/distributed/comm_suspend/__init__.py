@@ -13,7 +13,7 @@
 # limitations under the License.
 """Plan and coordinate communication suspension across training and rollout."""
 
-from .base import CommSuspendHandle, CommSuspendPlan, CommSuspendStats, TrainingCommMode
+from .base import CommSuspendHandle, CommSuspendPlan, CommSuspendRegistry, CommSuspendStats, TrainingCommMode
 from .coordinator import (
     TrainingCommCoordinator,
     iter_groups,
@@ -25,6 +25,7 @@ from .coordinator import (
 __all__ = [
     "CommSuspendHandle",
     "CommSuspendPlan",
+    "CommSuspendRegistry",
     "CommSuspendStats",
     "TrainingCommCoordinator",
     "TrainingCommMode",

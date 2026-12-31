@@ -25,12 +25,13 @@ import torch
 import torch.distributed as dist
 from torch.distributed import distributed_c10d as c10d
 
-from .base import CommSuspendStats
+from .base import CommSuspendHandle, CommSuspendRegistry, CommSuspendStats
 
 logger = logging.getLogger(__name__)
 
 
-class ReloadableCommSuspendHandle(dist._Backend):
+@CommSuspendRegistry.register("reloadable")
+class ReloadableCommSuspendHandle(dist._Backend, CommSuspendHandle):
     """Keep a process group alive while its device backend is released and rebuilt."""
 
     # Split children retain their parent's communicator across generations.
@@ -73,8 +74,8 @@ class ReloadableCommSuspendHandle(dist._Backend):
 
     @classmethod
     @cache
-    def register(cls, backend: str, device: str) -> str:
-        """Register an opt-in alias before training WORLD is created. Leave other factories untouched."""
+    def register_backend(cls, backend: str, device: str) -> str:
+        """Return a c10d alias so PyTorch creates the proxy when it builds WORLD and its default subgroups."""
         if not cls.is_supported(backend):
             raise RuntimeError(f"Reloading {backend} requires PyTorch 2.14+, Gloo and an extended c10d factory")
         plugin = dist.Backend._plugins[backend.upper()]

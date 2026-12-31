@@ -13,7 +13,7 @@
 # limitations under the License.
 """Suspend an existing device backend through its native PyTorch API."""
 
-from .base import CommSuspendStats
+from .base import CommSuspendHandle, CommSuspendRegistry, CommSuspendStats
 
 try:
     from torch.distributed import get_backend_impl
@@ -23,11 +23,17 @@ except ImportError:
         return pg._get_backend(device)
 
 
-class NativeCommSuspendHandle:
+@CommSuspendRegistry.register("native")
+class NativeCommSuspendHandle(CommSuspendHandle):
     """Use a device backend's native suspend, resume and memory_stats methods."""
 
     def __init__(self, backend):
         self._backend = backend
+
+    @classmethod
+    def register_backend(cls, backend: str, device: str) -> None:
+        """Native suspension uses the existing device backend and needs no registration."""
+        return None
 
     @staticmethod
     def is_supported(backend_type: type | None) -> bool:
